@@ -30,8 +30,15 @@ import Layout from '../components/Layout';
 import { fetchFacultyFromSupabase, getCachedFacultyData } from '../utils/facultyStore';
 import {
   gpsToCampusCoords,
+  campusCoordsToGps,
   findNearestLandmark,
+  isWithinCampus,
+  projectToCampus,
+  calculateDistanceMeters,
+  GPSPositionFilter,
+  CAMPUS_GPS_CENTER,
   GPSPosition,
+  parseCoordinates,
 } from '../utils/gpsUtils';
 
 import { PlaceItem, standardPlaces } from '../data/campusPlaces';
@@ -204,52 +211,62 @@ const CampusMap: React.FC = () => {
   const [gpsPosition, setGpsPosition] = useState<GPSPosition | null>(null);
   const [gpsStatus, setGpsStatus] = useState<'idle' | 'acquiring' | 'active' | 'denied' | 'error' | 'simulated'>('idle');
   const [gpsErrorMessage, setGpsErrorMessage] = useState<string | null>(null);
+  const [isFollowingUser, setIsFollowingUser] = useState(true);
+  const [isGpsModalOpen, setIsGpsModalOpen] = useState(false);
+  const [customCoordsInput, setCustomCoordsInput] = useState('');
+  const [customCoordsError, setCustomCoordsError] = useState<string | null>(null);
   const watchIdRef = useRef<number | null>(null);
   const simTimerRef = useRef<any>(null);
+  const latestGpsPositionRef = useRef<GPSPosition | null>(null);
+  const gpsFilterRef = useRef(new GPSPositionFilter(0.45));
 
-  // Send GPS Position to 3D Iframe
+  // Send GPS Position to 3D Iframe with smoothing & projection
   const sendGpsToIframe = useCallback((pos: GPSPosition) => {
-    const coords = gpsToCampusCoords(pos.lat, pos.lng);
+    const projection = projectToCampus(pos.lat, pos.lng);
     try {
       iframeRef.current?.contentWindow?.postMessage({
         type: 'UPDATE_GPS_POSITION',
         lat: pos.lat,
         lng: pos.lng,
         accuracy: pos.accuracy,
-        x: coords.x,
-        z: coords.z,
+        x: projection.x,
+        z: projection.z,
         heading: pos.heading,
         speed: pos.speed
       }, '*');
     } catch (_) { }
   }, []);
 
-  // Update From location when GPS updates
+  // Update From location when GPS updates (avoiding route rebuilds on every coordinate tick)
   const updateFromPlaceWithGps = useCallback((pos: GPSPosition, isSimulated = false) => {
+    const projection = projectToCampus(pos.lat, pos.lng);
     const nearest = findNearestLandmark(pos.lat, pos.lng);
 
-    // Only update starting location if destination is not yet chosen
     setFromPlace((prev) => {
+      // User manually selected a specific non-GPS room/place: retain user's choice
       if (prev && prev.id !== 'LIVE_GPS') return prev;
+      // If already LIVE_GPS, keep the exact same object reference so useEffect([fromPlace]) does NOT re-run
+      if (prev && prev.id === 'LIVE_GPS') return prev;
+
       return {
         id: 'LIVE_GPS',
         key: nearest.landmark.id,
-        name: isSimulated ? '🔵 Simulated GPS Walking' : '🔵 Live GPS (Laptop Location)',
+        name: isSimulated ? '🔵 Simulated GPS Walking' : '🔵 Live GPS Location',
         type: 'gate',
         block: nearest.landmark.block,
         floor: nearest.landmark.floor,
         floorLabel: 'Ground Floor',
         icon: '🔵',
-        subtitle: `${pos.lat.toFixed(5)}°N, ${pos.lng.toFixed(5)}°E · Near ${nearest.landmark.name}`
+        subtitle: projection.isClamped
+          ? `Main Gate (${(projection.distanceToCampus / 1000).toFixed(1)} km outside campus)`
+          : `Near ${nearest.landmark.name}`
       };
     });
 
     sendGpsToIframe(pos);
   }, [sendGpsToIframe]);
 
-
-
-  // Start Real Browser Geolocation Watch Position
+  // Start Real Browser Geolocation Watch Position with filtering
   const startGpsTracking = useCallback(() => {
     if (simTimerRef.current) {
       clearInterval(simTimerRef.current);
@@ -258,50 +275,81 @@ const CampusMap: React.FC = () => {
 
     if (!('geolocation' in navigator)) {
       setGpsStatus('error');
-      setGpsErrorMessage('Geolocation is not supported by your browser. Defaulting to Entrance F.');
-      const entranceF = standardPlaces.find(p => p.id === 'ENTRANCE_F') || standardPlaces[0];
-      setFromPlace(entranceF);
+      setGpsErrorMessage('Geolocation is not supported by your browser. Defaulting to Main Gate.');
+      const mainGate = standardPlaces.find(p => p.id === 'MAIN_GATE') || standardPlaces[0];
+      setFromPlace(mainGate);
       return;
     }
 
     setGpsStatus('acquiring');
     setGpsErrorMessage(null);
+    gpsFilterRef.current.reset();
 
-    const id = navigator.geolocation.watchPosition(
+    // 1. Initial quick fix to locate user immediately
+    navigator.geolocation.getCurrentPosition(
       (pos) => {
-        const currentPos: GPSPosition = {
+        const rawPos: GPSPosition = {
           lat: pos.coords.latitude,
           lng: pos.coords.longitude,
-          accuracy: Math.round(pos.coords.accuracy || 10),
+          accuracy: Math.round(pos.coords.accuracy || 8),
           altitude: pos.coords.altitude,
           heading: pos.coords.heading,
           speed: pos.coords.speed,
-          timestamp: pos.timestamp
+          timestamp: pos.timestamp || Date.now()
         };
-        setGpsPosition(currentPos);
+        const smoothedPos = gpsFilterRef.current.filter(rawPos);
+        latestGpsPositionRef.current = smoothedPos;
+        setGpsPosition(smoothedPos);
         setGpsStatus('active');
-        updateFromPlaceWithGps(currentPos, false);
+        updateFromPlaceWithGps(smoothedPos, false);
+      },
+      (err) => {
+        console.warn('Initial GPS check:', err.message);
+      },
+      {
+        enableHighAccuracy: true,
+        timeout: 10000,
+        maximumAge: 3000
+      }
+    );
+
+    // 2. Real-time watch position tracking user movement continuously
+    const id = navigator.geolocation.watchPosition(
+      (pos) => {
+        const rawPos: GPSPosition = {
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+          accuracy: Math.round(pos.coords.accuracy || 8),
+          altitude: pos.coords.altitude,
+          heading: pos.coords.heading,
+          speed: pos.coords.speed,
+          timestamp: pos.timestamp || Date.now()
+        };
+        const smoothedPos = gpsFilterRef.current.filter(rawPos);
+        latestGpsPositionRef.current = smoothedPos;
+        setGpsPosition(smoothedPos);
+        setGpsStatus('active');
+        updateFromPlaceWithGps(smoothedPos, false);
       },
       (err) => {
         console.warn('GPS Error:', err.message);
         if (err.code === err.PERMISSION_DENIED) {
           setGpsStatus('denied');
-          setGpsErrorMessage('Location permission denied. Defaulting to Main Entrance.');
+          setGpsErrorMessage('Location permission denied. Defaulting to Main Gate.');
         } else {
           setGpsStatus('error');
-          setGpsErrorMessage(err.message || 'Unable to retrieve GPS location. Defaulting to Main Entrance.');
+          setGpsErrorMessage(err.message || 'Unable to retrieve GPS location. Defaulting to Main Gate.');
         }
-        // Fallback to provided entrance point when live location is unavailable
         setFromPlace((prevFrom) => {
           if (!prevFrom || prevFrom.id === 'LIVE_GPS') {
-            return standardPlaces.find(p => p.id === 'ENTRANCE_F') || standardPlaces[0];
+            return standardPlaces.find(p => p.id === 'MAIN_GATE') || standardPlaces[0];
           }
           return prevFrom;
         });
       },
       {
         enableHighAccuracy: true,
-        timeout: 10000,
+        timeout: 15000,
         maximumAge: 0
       }
     );
@@ -321,7 +369,126 @@ const CampusMap: React.FC = () => {
     }
     setGpsStatus('idle');
     setGpsPosition(null);
+    latestGpsPositionRef.current = null;
+    gpsFilterRef.current.reset();
   }, []);
+
+  // Recenter Camera on User GPS
+  const handleRecenterUser = useCallback(() => {
+    setIsFollowingUser(true);
+    try {
+      iframeRef.current?.contentWindow?.postMessage({ type: 'RECENTER_USER' }, '*');
+    } catch (_) { }
+  }, []);
+
+  // Toggle Camera Follow Mode
+  const toggleFollowUser = useCallback(() => {
+    setIsFollowingUser((prev) => {
+      const next = !prev;
+      try {
+        iframeRef.current?.contentWindow?.postMessage({ type: 'SET_FOLLOW_USER', enabled: next }, '*');
+      } catch (_) { }
+      return next;
+    });
+  }, []);
+
+  // Google Maps Pinpoint Presets for SBJITMR Campus
+  const GOOGLE_MAPS_PRESETS = useMemo(() => [
+    { label: 'S.B. Jain Main Gate', lat: 21.212380, lng: 78.973194, icon: '🏛️', desc: 'Main Campus Entrance' },
+    { label: 'Central Lawn & Courtyard', lat: 21.212922, lng: 78.973213, icon: '🌿', desc: 'Heart of SBJITMR Campus' },
+    { label: 'Block F (First Year Wing)', lat: 21.212960, lng: 78.972712, icon: '🎓', desc: 'F004-F005 Ground Entry' },
+    { label: 'Admin Block & Principal Office', lat: 21.213139, lng: 78.973155, icon: '🏛️', desc: 'Administration & Admissions' },
+    { label: 'Block M (CSE / AIML Dept)', lat: 21.212767, lng: 78.973598, icon: '💻', desc: 'Computer Science & AI Wing' },
+    { label: 'Block B (Mechanical / Stage)', lat: 21.212731, lng: 78.973290, icon: '⚙️', desc: 'Mechanical Engineering & Stage' },
+    { label: 'Block E (ETC / MBA)', lat: 21.212747, lng: 78.972693, icon: '📡', desc: 'Electronics & MBA Wing' },
+    { label: 'Campus Canteen & Cafeteria', lat: 21.213789, lng: 78.972403, icon: '🍽️', desc: 'Food Court & Refreshments' },
+    { label: 'Parking Area A', lat: 21.212669, lng: 78.973194, icon: '🅿️', desc: 'Main Vehicle Parking' },
+  ], []);
+
+  // Apply custom Google Maps GPS location
+  const applyCustomGps = useCallback((lat: number, lng: number, label: string) => {
+    if (simTimerRef.current) {
+      clearInterval(simTimerRef.current);
+      simTimerRef.current = null;
+    }
+    if (watchIdRef.current !== null) {
+      navigator.geolocation?.clearWatch(watchIdRef.current);
+      watchIdRef.current = null;
+    }
+    gpsFilterRef.current.reset();
+
+    const pos: GPSPosition = {
+      lat,
+      lng,
+      accuracy: 2, // High Google Maps Pinpoint accuracy
+      altitude: 0,
+      heading: null,
+      speed: 0,
+      timestamp: Date.now()
+    };
+    latestGpsPositionRef.current = pos;
+    setGpsPosition(pos);
+    setGpsStatus('active');
+    setGpsErrorMessage(null);
+    setIsGpsModalOpen(false);
+
+    const nearest = findNearestLandmark(lat, lng);
+    setFromPlace({
+      id: 'LIVE_GPS',
+      key: nearest.landmark.id,
+      name: `📍 Google Maps: ${label}`,
+      type: 'gate',
+      block: nearest.landmark.block,
+      floor: nearest.landmark.floor,
+      floorLabel: 'Ground Floor',
+      icon: '📍',
+      subtitle: `${lat.toFixed(5)}°N, ${lng.toFixed(5)}°E · Google Maps Pin`
+    });
+
+    sendGpsToIframe(pos);
+    handleRecenterUser();
+  }, [sendGpsToIframe, handleRecenterUser]);
+
+  const handleApplyCustomCoords = useCallback(() => {
+    const parsed = parseCoordinates(customCoordsInput);
+    if (!parsed) {
+      setCustomCoordsError('Invalid coordinates. Please enter format like "21.212922, 78.973213" or a Google Maps link.');
+      return;
+    }
+    setCustomCoordsError(null);
+    applyCustomGps(parsed.lat, parsed.lng, `Pin (${parsed.lat.toFixed(4)}, ${parsed.lng.toFixed(4)})`);
+  }, [customCoordsInput, applyCustomGps]);
+
+  // Device orientation / compass heading for mobile devices
+  useEffect(() => {
+    if (gpsStatus !== 'active') return;
+
+    const handleOrientation = (e: DeviceOrientationEvent) => {
+      let heading: number | null = null;
+      if ((e as any).webkitCompassHeading !== undefined && (e as any).webkitCompassHeading !== null) {
+        heading = (e as any).webkitCompassHeading;
+      } else if (e.alpha !== null && !isNaN(e.alpha)) {
+        heading = (360 - e.alpha) % 360;
+      }
+
+      if (heading !== null && !isNaN(heading)) {
+        try {
+          iframeRef.current?.contentWindow?.postMessage({
+            type: 'UPDATE_COMPASS_HEADING',
+            heading: Math.round(heading)
+          }, '*');
+        } catch (_) { }
+      }
+    };
+
+    window.addEventListener('deviceorientationabsolute', handleOrientation as any, true);
+    window.addEventListener('deviceorientation', handleOrientation, true);
+
+    return () => {
+      window.removeEventListener('deviceorientationabsolute', handleOrientation as any, true);
+      window.removeEventListener('deviceorientation', handleOrientation, true);
+    };
+  }, [gpsStatus]);
 
   // Cleanup on unmount
   useEffect(() => {
@@ -333,40 +500,73 @@ const CampusMap: React.FC = () => {
 
   // Attempt to use Live GPS location by default on load; fall back to entrance point if unavailable
   useEffect(() => {
-  if (fromId) return; // QR already set start
-  startGpsTracking();
+    if (fromId) return; // QR already set start
+    startGpsTracking();
   }, [startGpsTracking, fromId]);
 
-  // Simulated GPS Walk across campus for testing indoors
+  // Smooth Simulated GPS Walk across actual campus paths & corridors for testing
   const startSimulatedWalk = useCallback(() => {
     stopGpsTracking();
     setGpsStatus('simulated');
     setGpsErrorMessage(null);
+    gpsFilterRef.current.reset();
 
+    // High-fidelity pathway nodes through SB Jain campus
     const waypoints = [
-      { lat: 21.23200, lng: 79.03010 },
-      { lat: 21.23230, lng: 79.03048 },
-      { lat: 21.23245, lng: 79.03060 },
-      { lat: 21.23260, lng: 79.03040 },
-      { lat: 21.23270, lng: 79.03075 },
+      { name: 'S.B. Jain Main Gate', x: -2, z: 60 },
+      { name: 'Parking Area A', x: -2, z: 28 },
+      { name: 'Courtyard Spine', x: -2, z: 17.2 },
+      { name: 'Central Open Lawn', x: -4, z: -6 },
+      { name: 'Entrance F', x: -52, z: -4.2 },
+      { name: 'Admin Entrance', x: -6, z: -24 },
+      { name: 'Courtyard Spine', x: -2, z: 17.2 },
+      { name: 'Block B Entrance', x: 8, z: 21.2 },
+      { name: 'Block M Entrance', x: 40, z: 16 },
+      { name: 'Parking Area A', x: -2, z: 28 },
+      { name: 'Block E Entrance', x: -54, z: 19.4 },
+      { name: 'Return to Main Gate', x: -2, z: 60 },
     ];
 
-    let stepIndex = 0;
+    let currentWpIdx = 0;
+    let progress = 0;
+    const stepSize = 0.07; // Smooth progress along each segment
+
     const updateSimStep = () => {
-      const wp = waypoints[stepIndex % waypoints.length];
+      const p1 = waypoints[currentWpIdx];
+      const nextIdx = (currentWpIdx + 1) % waypoints.length;
+      const p2 = waypoints[nextIdx];
+
+      progress += stepSize;
+      if (progress >= 1.0) {
+        progress = 0;
+        currentWpIdx = nextIdx;
+      }
+
+      const currX = p1.x + (p2.x - p1.x) * progress;
+      const currZ = p1.z + (p2.z - p1.z) * progress;
+      const gps = campusCoordsToGps(currX, currZ);
+
+      // Direction of travel (heading)
+      const dx = p2.x - p1.x;
+      const dz = p2.z - p1.z;
+      const headingDeg = Math.round(((Math.atan2(dx, dz) * 180 / Math.PI) + 360) % 360);
+
       const simPos: GPSPosition = {
-        lat: wp.lat + (Math.random() - 0.5) * 0.00003,
-        lng: wp.lng + (Math.random() - 0.5) * 0.00003,
-        accuracy: 4,
+        lat: gps.lat,
+        lng: gps.lng,
+        accuracy: 3,
+        heading: headingDeg,
+        speed: 1.25,
         timestamp: Date.now()
       };
+
+      latestGpsPositionRef.current = simPos;
       setGpsPosition(simPos);
       updateFromPlaceWithGps(simPos, true);
-      stepIndex++;
     };
 
     updateSimStep();
-    simTimerRef.current = setInterval(updateSimStep, 2500);
+    simTimerRef.current = setInterval(updateSimStep, 350);
   }, [stopGpsTracking, updateFromPlaceWithGps]);
 
   // ─── Data loading ───────────────────────────────────
@@ -414,6 +614,24 @@ const CampusMap: React.FC = () => {
     if (!cleanQuery) {
       // In "All" and all category tabs, show the entire list so every room is visible and scrollable
       return list;
+    }
+
+    // Coordinate input detection: e.g. "21.212922, 78.973213" or Google Maps link
+    const parsedCoords = parseCoordinates(cleanQuery);
+    if (parsedCoords) {
+      const nearest = findNearestLandmark(parsedCoords.lat, parsedCoords.lng);
+      return [{
+        id: 'LIVE_GPS_CUSTOM',
+        key: nearest.landmark.id,
+        name: `📍 Google Maps Pin (${parsedCoords.lat.toFixed(5)}, ${parsedCoords.lng.toFixed(5)})`,
+        type: 'gate',
+        block: nearest.landmark.block,
+        floor: 0,
+        floorLabel: 'Ground Floor',
+        icon: '📍',
+        subtitle: `Coordinates: ${parsedCoords.lat.toFixed(6)}, ${parsedCoords.lng.toFixed(6)} · Near ${nearest.landmark.name}`,
+        cabin: 'LIVE_GPS'
+      }];
     }
 
     const normQuery = cleanQuery.toUpperCase().replace(/\s+/g, '');
@@ -540,14 +758,22 @@ const CampusMap: React.FC = () => {
   // ─── Send Navigation Route to 3D Iframe ────────────
   const sendRouteToIframe = useCallback((from: PlaceItem, to: PlaceItem) => {
     try {
+      const isLiveGps = from.id === 'LIVE_GPS';
+      const livePos = latestGpsPositionRef.current;
+      const liveCoords = (isLiveGps && livePos) ? projectToCampus(livePos.lat, livePos.lng) : null;
+
       iframeRef.current?.contentWindow?.postMessage({
         type: 'NAVIGATE_ROUTE',
+        useLiveGps: isLiveGps,
+        coords: liveCoords ? { x: liveCoords.x, z: liveCoords.z } : undefined,
         from: {
           id: from.id,
           key: from.key || from.id,
           name: from.name,
           block: from.block,
-          floor: from.floor
+          floor: from.floor,
+          x: liveCoords?.x,
+          z: liveCoords?.z
         },
         to: {
           id: to.id,
@@ -596,7 +822,7 @@ const CampusMap: React.FC = () => {
   }, [fromPlace, toPlace, iframeLoaded, sendRouteToIframe, sendResetToIframe]);
 
   // ─── Handle URL query params ───────────────────────
-    // ─── Handle URL query params (QR from=  /  room= ) ───
+  // ─── Handle URL query params (QR from=  /  room= ) ───
   useEffect(() => {
     const roomParam = searchParams.get('room');
     const cabinParam = searchParams.get('cabin');
@@ -732,8 +958,8 @@ const CampusMap: React.FC = () => {
               key={cat}
               onClick={() => setCategoryFilter(cat)}
               className={`px-2.5 py-1 rounded-lg text-[10px] font-bold capitalize transition whitespace-nowrap ${categoryFilter === cat
-                  ? 'bg-emerald-500 text-white shadow-sm'
-                  : isDarkTheme ? 'text-gray-400 hover:bg-gray-700' : 'text-gray-600 hover:bg-gray-200/70'
+                ? 'bg-emerald-500 text-white shadow-sm'
+                : isDarkTheme ? 'text-gray-400 hover:bg-gray-700' : 'text-gray-600 hover:bg-gray-200/70'
                 }`}
             >
               {cat === 'all' ? '✨ All' : cat === 'academic' ? '🎓 Academic' : cat === 'faculty' ? '👤 Faculty' : cat === 'amenities' ? '🍽️ Amenities' : '🚪 Gates/Parking'}
@@ -811,8 +1037,8 @@ const CampusMap: React.FC = () => {
           initial={{ opacity: 0, y: -10 }}
           animate={{ opacity: 1, y: 0 }}
           className={`p-3.5 sm:p-5 rounded-2xl sm:rounded-3xl border mb-4 sm:mb-5 shadow-xl backdrop-blur-xl relative z-30 transition-all ${isDark
-              ? 'bg-gray-800/90 border-gray-700/80 shadow-black/40'
-              : 'bg-white/95 border-gray-200 shadow-slate-200/60'
+            ? 'bg-gray-800/90 border-gray-700/80 shadow-black/40'
+            : 'bg-white/95 border-gray-200 shadow-slate-200/60'
             }`}
         >
           <div className="flex flex-col lg:flex-row items-stretch lg:items-center gap-3">
@@ -837,18 +1063,26 @@ const CampusMap: React.FC = () => {
                     onChange={(e) => { setFromQuery(e.target.value); setIsFromDropdownOpen(true); }}
                     onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleFromInputSubmit(); } }}
                     className={`w-full pl-11 pr-32 py-2.5 sm:py-3 rounded-xl sm:rounded-2xl text-xs sm:text-sm font-semibold border outline-none transition-all ${isDark
-                        ? 'bg-gray-900/90 border-gray-700 text-white placeholder-gray-500 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20'
-                        : 'bg-gray-50/90 border-gray-200 text-gray-900 placeholder-gray-400 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20'
+                      ? 'bg-gray-900/90 border-gray-700 text-white placeholder-gray-500 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20'
+                      : 'bg-gray-50/90 border-gray-200 text-gray-900 placeholder-gray-400 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20'
                       }`}
                   />
                   <div className="absolute right-2.5 flex items-center gap-1.5 z-20">
                     <button
                       onClick={startGpsTracking}
-                      title="Use live GPS location from your laptop"
+                      title="Use live GPS location from your device"
                       className="px-2.5 py-1 rounded-lg bg-blue-500/20 hover:bg-blue-500/30 text-blue-400 font-bold text-[11px] flex items-center gap-1 transition active:scale-95 border border-blue-500/30"
                     >
                       <Crosshair size={12} className={gpsStatus === 'acquiring' ? 'animate-spin' : ''} />
                       <span className="hidden sm:inline">Use GPS</span>
+                    </button>
+                    <button
+                      onClick={() => setIsGpsModalOpen(true)}
+                      title="Calibrate GPS with Google Maps"
+                      className="px-2 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-400 font-bold text-[11px] flex items-center gap-1 transition active:scale-95 border border-emerald-500/30"
+                    >
+                      <MapPin size={11} />
+                      <span className="hidden sm:inline">Maps Pin</span>
                     </button>
                     {fromPlace && (
                       <button
@@ -866,7 +1100,20 @@ const CampusMap: React.FC = () => {
                 <AnimatePresence>
                   {isFromDropdownOpen && renderDropdown(
                     filteredFromOptions,
-                    (item) => { setFromPlace(item); setFromQuery(''); setIsFromDropdownOpen(false); },
+                    (item) => {
+                      if (item.id === 'LIVE_GPS_CUSTOM') {
+                        const parsed = parseCoordinates(item.subtitle || item.name);
+                        if (parsed) {
+                          applyCustomGps(parsed.lat, parsed.lng, `Pin (${parsed.lat.toFixed(4)}, ${parsed.lng.toFixed(4)})`);
+                          setFromQuery('');
+                          setIsFromDropdownOpen(false);
+                          return;
+                        }
+                      }
+                      setFromPlace(item);
+                      setFromQuery('');
+                      setIsFromDropdownOpen(false);
+                    },
                     () => setIsFromDropdownOpen(false),
                     'Select Starting Room / Block',
                     fromCategoryFilter,
@@ -890,8 +1137,8 @@ const CampusMap: React.FC = () => {
                     onChange={(e) => { setToQuery(e.target.value); setIsToDropdownOpen(true); }}
                     onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleToInputSubmit(); } }}
                     className={`w-full pl-11 pr-10 py-2.5 sm:py-3 rounded-xl sm:rounded-2xl text-xs sm:text-sm font-semibold border outline-none transition-all ${isDark
-                        ? 'bg-gray-900/90 border-gray-700 text-white placeholder-gray-500 focus:border-rose-500 focus:ring-2 focus:ring-rose-500/20'
-                        : 'bg-gray-50/90 border-gray-200 text-gray-900 placeholder-gray-400 focus:border-rose-500 focus:ring-2 focus:ring-rose-500/20'
+                      ? 'bg-gray-900/90 border-gray-700 text-white placeholder-gray-500 focus:border-rose-500 focus:ring-2 focus:ring-rose-500/20'
+                      : 'bg-gray-50/90 border-gray-200 text-gray-900 placeholder-gray-400 focus:border-rose-500 focus:ring-2 focus:ring-rose-500/20'
                       }`}
                   />
                   {toPlace && (
@@ -930,19 +1177,43 @@ const CampusMap: React.FC = () => {
 
             </div>
 
-            {/* Mobile & Desktop Action Toolbar (Live GPS, Swap & Reset) */}
-            <div className="flex items-center justify-between lg:justify-start gap-2 pt-1 lg:pt-0">
+            {/* Mobile & Desktop Action Toolbar (Live GPS, Google Maps GPS, Recenter, Swap & Reset) */}
+            <div className="flex items-center justify-between lg:justify-start gap-2 pt-1 lg:pt-0 flex-wrap">
               <button
                 onClick={gpsStatus === 'active' || gpsStatus === 'simulated' ? stopGpsTracking : startGpsTracking}
-                title="Toggle live laptop GPS navigation"
-                className={`flex-1 lg:flex-none px-3.5 py-2.5 sm:py-3 rounded-xl sm:rounded-2xl border shadow-sm transition-all active:scale-95 flex items-center justify-center gap-1.5 text-xs font-bold ${
-                  gpsStatus === 'active' || gpsStatus === 'simulated'
-                    ? 'bg-blue-600 border-blue-500 text-white shadow-blue-500/30'
-                    : isDark ? 'bg-gray-800 border-gray-700 text-blue-400 hover:bg-gray-700' : 'bg-white border-gray-200 text-blue-600 hover:bg-gray-50'
-                }`}
+                title="Toggle device hardware live GPS"
+                className={`flex-1 lg:flex-none px-3.5 py-2.5 sm:py-3 rounded-xl sm:rounded-2xl border shadow-sm transition-all active:scale-95 flex items-center justify-center gap-1.5 text-xs font-bold ${gpsStatus === 'active' || gpsStatus === 'simulated'
+                  ? 'bg-blue-600 border-blue-500 text-white shadow-blue-500/30'
+                  : isDark ? 'bg-gray-800 border-gray-700 text-blue-400 hover:bg-gray-700' : 'bg-white border-gray-200 text-blue-600 hover:bg-gray-50'
+                  }`}
               >
                 <Radio size={15} className={gpsStatus === 'active' ? 'animate-pulse text-cyan-300' : ''} />
                 <span>{gpsStatus === 'active' ? 'GPS Active' : gpsStatus === 'simulated' ? 'Sim Walk' : 'Live GPS'}</span>
+              </button>
+
+              <button
+                onClick={() => setIsGpsModalOpen(true)}
+                title="Calibrate GPS location with Google Maps"
+                className={`flex-1 lg:flex-none px-3.5 py-2.5 sm:py-3 rounded-xl sm:rounded-2xl border shadow-sm transition-all active:scale-95 flex items-center justify-center gap-1.5 text-xs font-bold ${
+                  isDark
+                    ? 'bg-gray-800 border-gray-700 text-emerald-400 hover:bg-gray-700'
+                    : 'bg-white border-gray-200 text-emerald-600 hover:bg-gray-50'
+                }`}
+              >
+                <MapPin size={15} />
+                <span>Google Maps GPS</span>
+              </button>
+
+              <button
+                onClick={handleRecenterUser}
+                title="Recenter camera on your GPS location"
+                className={`px-3 py-2.5 sm:py-3 rounded-xl sm:rounded-2xl border shadow-sm transition-all active:scale-95 flex items-center justify-center gap-1.5 text-xs font-bold ${isDark
+                  ? 'bg-gray-800 border-gray-700 text-cyan-400 hover:bg-gray-700'
+                  : 'bg-white border-gray-200 text-cyan-600 hover:bg-gray-50'
+                  }`}
+              >
+                <Navigation size={14} className="rotate-45" />
+                <span className="hidden sm:inline">Recenter</span>
               </button>
 
               <button
@@ -950,8 +1221,8 @@ const CampusMap: React.FC = () => {
                 title="Swap From ↔ Where"
                 disabled={!fromPlace && !toPlace}
                 className={`flex-1 lg:flex-none px-3.5 py-2.5 sm:py-3 rounded-xl sm:rounded-2xl border shadow-sm transition-all active:scale-95 flex items-center justify-center gap-1.5 text-xs font-bold disabled:opacity-40 disabled:cursor-not-allowed ${isDark
-                    ? 'bg-gray-800 border-gray-700 text-emerald-400 hover:bg-gray-700'
-                    : 'bg-white border-gray-200 text-emerald-600 hover:bg-gray-50'
+                  ? 'bg-gray-800 border-gray-700 text-gray-300 hover:bg-gray-700'
+                  : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
                   }`}
               >
                 <ArrowUpDown size={15} /> <span>Swap</span>
@@ -960,7 +1231,7 @@ const CampusMap: React.FC = () => {
               <button
                 onClick={() => { stopGpsTracking(); handleReset(); }}
                 title="Clear both & show full campus"
-                className={`flex-1 lg:flex-none px-4 py-2.5 sm:py-3 rounded-xl sm:rounded-2xl border text-xs font-bold transition-all active:scale-95 flex items-center justify-center gap-1.5 ${isDark ? 'bg-gray-800 border-gray-700 text-gray-300 hover:bg-gray-700' : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
+                className={`flex-1 lg:flex-none px-4 py-2.5 sm:py-3 rounded-xl sm:rounded-2xl border text-xs font-bold transition-all active:scale-95 flex items-center justify-center gap-1.5 ${isDark ? 'bg-gray-800 border-gray-700 text-gray-400 hover:bg-gray-700' : 'bg-white border-gray-200 text-gray-500 hover:bg-gray-50'
                   }`}
               >
                 <RotateCcw size={14} /> <span>Reset Map</span>
@@ -976,40 +1247,57 @@ const CampusMap: React.FC = () => {
                 initial={{ opacity: 0, height: 0 }}
                 animate={{ opacity: 1, height: 'auto' }}
                 exit={{ opacity: 0, height: 0 }}
-                className={`mt-3 pt-3 border-t flex flex-wrap items-center justify-between gap-2.5 text-xs ${
-                  isDark ? 'border-gray-700/80' : 'border-gray-200/80'
-                }`}
+                className={`mt-3 pt-3 border-t flex flex-wrap items-center justify-between gap-2.5 text-xs ${isDark ? 'border-gray-700/80' : 'border-gray-200/80'
+                  }`}
               >
                 {/* Status Indicator */}
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   {gpsStatus === 'acquiring' && (
                     <div className="flex items-center gap-2 text-amber-500 font-bold">
                       <RefreshCw size={14} className="animate-spin" />
-                      <span>Acquiring GPS Signal from Laptop…</span>
+                      <span>Acquiring high-precision GPS satellite signal…</span>
                     </div>
                   )}
-                  {gpsStatus === 'active' && gpsPosition && (
-                    <div className="flex items-center gap-2 text-cyan-400 font-bold">
-                      <span className="w-2.5 h-2.5 rounded-full bg-cyan-400 animate-ping" />
-                      <CheckCircle2 size={14} className="text-cyan-400" />
-                      <span>Live GPS Connected</span>
-                      <span className={`font-mono text-[11px] px-2 py-0.5 rounded-md border ${isDark ? 'bg-gray-900 border-gray-700 text-cyan-300' : 'bg-slate-100 border-gray-300 text-cyan-700'}`}>
-                        {gpsPosition.lat.toFixed(5)}° N, {gpsPosition.lng.toFixed(5)}° E
-                      </span>
-                      <span className="text-[10px] text-gray-400">
-                        (±{gpsPosition.accuracy}m Accuracy)
-                      </span>
-                    </div>
-                  )}
-                  {gpsStatus === 'simulated' && gpsPosition && (
-                    <div className="flex items-center gap-2 text-emerald-400 font-bold">
-                      <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
-                      <span>Simulated GPS Active — Cursor moving on map</span>
-                      <span className={`font-mono text-[11px] px-2 py-0.5 rounded-md border ${isDark ? 'bg-gray-900 border-gray-700 text-emerald-300' : 'bg-slate-100 border-gray-300 text-emerald-700'}`}>
-                        {gpsPosition.lat.toFixed(5)}° N, {gpsPosition.lng.toFixed(5)}° E
-                      </span>
-                    </div>
-                  )}
+                  {gpsStatus === 'active' && gpsPosition && (() => {
+                    const isWithin = isWithinCampus(gpsPosition.lat, gpsPosition.lng);
+                    const distFromCenter = calculateDistanceMeters(gpsPosition.lat, gpsPosition.lng, CAMPUS_GPS_CENTER.lat, CAMPUS_GPS_CENTER.lng);
+                    const nearest = findNearestLandmark(gpsPosition.lat, gpsPosition.lng);
+                    return (
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="w-2.5 h-2.5 rounded-full bg-cyan-400 animate-ping" />
+                        <CheckCircle2 size={14} className="text-cyan-400" />
+                        <span className="text-cyan-400 font-bold">
+                          {isWithin ? 'Live GPS Connected · On Campus' : `Outside Campus (${(distFromCenter / 1000).toFixed(1)} km away)`}
+                        </span>
+                        <span className={`font-mono text-[11px] px-2 py-0.5 rounded-md border ${isDark ? 'bg-gray-900 border-gray-700 text-cyan-300' : 'bg-slate-100 border-gray-300 text-cyan-700'}`}>
+                          {gpsPosition.lat.toFixed(5)}° N, {gpsPosition.lng.toFixed(5)}° E
+                        </span>
+                        <span className="text-[11px] text-gray-400">
+                          (±{gpsPosition.accuracy}m Accuracy · Near {nearest.landmark.name})
+                        </span>
+                        {!isWithin && (
+                          <span className="text-[11px] text-amber-400 font-medium">
+                            Placed at Main Gate · Walk or try "Simulate GPS"
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })()}
+                  {gpsStatus === 'simulated' && gpsPosition && (() => {
+                    const nearest = findNearestLandmark(gpsPosition.lat, gpsPosition.lng);
+                    return (
+                      <div className="flex items-center gap-2 flex-wrap text-emerald-400 font-bold">
+                        <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
+                        <span>Simulated GPS Active — Walking Real-time</span>
+                        <span className={`font-mono text-[11px] px-2 py-0.5 rounded-md border ${isDark ? 'bg-gray-900 border-gray-700 text-emerald-300' : 'bg-slate-100 border-gray-300 text-emerald-700'}`}>
+                          {gpsPosition.lat.toFixed(5)}° N, {gpsPosition.lng.toFixed(5)}° E
+                        </span>
+                        <span className="text-[11px] text-gray-400 font-normal">
+                          (Near {nearest.landmark.name})
+                        </span>
+                      </div>
+                    );
+                  })()}
                   {gpsStatus === 'denied' && (
                     <div className="flex items-center gap-2 text-rose-500 font-bold">
                       <AlertTriangle size={14} />
@@ -1028,12 +1316,11 @@ const CampusMap: React.FC = () => {
                 <div className="flex items-center gap-2 ml-auto">
                   <button
                     onClick={startSimulatedWalk}
-                    title="Simulate GPS position updates across campus for testing when indoors"
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${
-                      gpsStatus === 'simulated'
-                        ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30'
-                        : isDark ? 'bg-gray-800 text-gray-400 hover:text-white border-gray-700' : 'bg-gray-100 text-gray-600 hover:text-gray-900 border-gray-200'
-                    }`}
+                    title="Simulate GPS walking across campus paths in real-time"
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${gpsStatus === 'simulated'
+                      ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30'
+                      : isDark ? 'bg-gray-800 text-gray-400 hover:text-white border-gray-700' : 'bg-gray-100 text-gray-600 hover:text-gray-900 border-gray-200'
+                      }`}
                   >
                     🔵 Simulate GPS
                   </button>
@@ -1102,24 +1389,48 @@ const CampusMap: React.FC = () => {
                 className="w-full h-full border-0"
                 allow="geolocation; fullscreen"
                 onLoad={() => {
-                setIframeLoaded(true);
-                if (fromId) {
-                  iframeRef.current?.contentWindow?.postMessage(
-                  { type: "SET_START", preset: fromId, from: fromId, start: fromId },
-                  "*"
-      );
-    }
-  }}
-/>
+                  setIframeLoaded(true);
+                  if (fromId) {
+                    iframeRef.current?.contentWindow?.postMessage(
+                      { type: "SET_START", preset: fromId, from: fromId, start: fromId },
+                      "*"
+                    );
+                  }
+                }}
+              />
 
               {/* Viewport Floating Controls */}
               <div className="absolute right-3 top-3 sm:right-4 sm:top-4 z-20 flex flex-col gap-2">
                 <button
                   onClick={toggleFullscreen}
-                  className={`p-2 sm:p-2.5 rounded-xl shadow-lg transition-all backdrop-blur-md ${isDark ? 'bg-gray-800/90 text-white hover:bg-gray-700' : 'bg-white/90 text-gray-700 hover:bg-white'}`}
+                  className={`p-2 sm:p-2.5 rounded-xl shadow-lg transition-all backdrop-blur-md active:scale-95 ${isDark ? 'bg-gray-800/90 text-white hover:bg-gray-700' : 'bg-white/90 text-gray-700 hover:bg-white'}`}
                   title={`${isFullscreen ? 'Exit fullscreen' : 'Fullscreen'} (F)`}
                 >
                   {isFullscreen ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+                </button>
+
+                <button
+                  onClick={handleRecenterUser}
+                  className={`p-2 sm:p-2.5 rounded-xl shadow-lg transition-all backdrop-blur-md active:scale-95 ${
+                    isFollowingUser && (gpsStatus === 'active' || gpsStatus === 'simulated')
+                      ? 'bg-blue-600 text-white shadow-blue-500/40 border border-blue-400'
+                      : isDark
+                      ? 'bg-gray-800/90 text-blue-400 hover:bg-gray-700'
+                      : 'bg-white/90 text-blue-600 hover:bg-white'
+                  }`}
+                  title="Recenter camera on your GPS location"
+                >
+                  <Navigation size={16} className="rotate-45" />
+                </button>
+
+                <button
+                  onClick={() => setIsGpsModalOpen(true)}
+                  className={`p-2 sm:p-2.5 rounded-xl shadow-lg transition-all backdrop-blur-md active:scale-95 ${
+                    isDark ? 'bg-gray-800/90 text-emerald-400 hover:bg-gray-700' : 'bg-white/90 text-emerald-600 hover:bg-white'
+                  }`}
+                  title="Google Maps Accurate GPS Pinpoint"
+                >
+                  <MapPin size={16} />
                 </button>
               </div>
 
@@ -1254,16 +1565,16 @@ const CampusMap: React.FC = () => {
                     ]).map((step, idx, arr) => (
                       <div key={idx} className="flex items-start gap-2 text-xs">
                         <div className={`w-4.5 h-4.5 rounded-full flex items-center justify-center shrink-0 text-[9px] font-bold mt-0.5 ${idx === 0
-                            ? 'bg-cyan-500/20 text-cyan-500'
-                            : idx === arr.length - 1
-                              ? 'bg-rose-500/20 text-rose-500'
-                              : isDark ? 'bg-gray-700 text-gray-300' : 'bg-gray-100 text-gray-600'
+                          ? 'bg-cyan-500/20 text-cyan-500'
+                          : idx === arr.length - 1
+                            ? 'bg-rose-500/20 text-rose-500'
+                            : isDark ? 'bg-gray-700 text-gray-300' : 'bg-gray-100 text-gray-600'
                           }`}>
                           {idx + 1}
                         </div>
                         <p className={`leading-relaxed ${idx === arr.length - 1
-                            ? isDark ? 'text-emerald-400 font-bold' : 'text-emerald-600 font-bold'
-                            : isDark ? 'text-gray-300' : 'text-gray-700'
+                          ? isDark ? 'text-emerald-400 font-bold' : 'text-emerald-600 font-bold'
+                          : isDark ? 'text-gray-300' : 'text-gray-700'
                           }`}>
                           {step}
                         </p>
@@ -1358,8 +1669,8 @@ const CampusMap: React.FC = () => {
                         }
                       }}
                       className={`w-full p-2 rounded-xl text-left text-xs transition flex items-center justify-between mb-1 ${toPlace?.name === f.name
-                          ? isDark ? 'bg-emerald-900/40 text-emerald-400' : 'bg-emerald-50 text-emerald-700 font-bold'
-                          : isDark ? 'hover:bg-gray-700/60 text-gray-300' : 'hover:bg-gray-50 text-gray-700'
+                        ? isDark ? 'bg-emerald-900/40 text-emerald-400' : 'bg-emerald-50 text-emerald-700 font-bold'
+                        : isDark ? 'hover:bg-gray-700/60 text-gray-300' : 'hover:bg-gray-50 text-gray-700'
                         }`}
                     >
                       <div>
@@ -1385,6 +1696,132 @@ const CampusMap: React.FC = () => {
         </div>
       </div>
 
+      {/* ═══ Google Maps GPS Calibration Modal ═══ */}
+      <AnimatePresence>
+        {isGpsModalOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 overflow-y-auto"
+            onClick={() => setIsGpsModalOpen(false)}
+          >
+            <motion.div
+              initial={{ scale: 0.95, opacity: 0, y: 15 }}
+              animate={{ scale: 1, opacity: 1, y: 0 }}
+              exit={{ scale: 0.95, opacity: 0, y: 15 }}
+              onClick={(e) => e.stopPropagation()}
+              className={`w-full max-w-lg rounded-3xl p-5 sm:p-6 shadow-2xl border ${
+                isDark ? 'bg-gray-900 border-gray-700 text-white' : 'bg-white border-gray-200 text-gray-900'
+              }`}
+            >
+              {/* Header */}
+              <div className="flex items-center justify-between mb-4 pb-3 border-b border-gray-200 dark:border-gray-800">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-blue-500/20 text-blue-500 flex items-center justify-center">
+                    <MapPin size={20} />
+                  </div>
+                  <div>
+                    <h3 className="text-base sm:text-lg font-bold">Google Maps Accurate GPS</h3>
+                    <p className="text-[11px] text-gray-500 dark:text-gray-400">
+                      S.B. Jain Institute of Technology, Management & Research
+                    </p>
+                  </div>
+                </div>
+                <button
+                  onClick={() => setIsGpsModalOpen(false)}
+                  className={`p-1.5 rounded-xl transition ${isDark ? 'hover:bg-gray-800 text-gray-400' : 'hover:bg-gray-100 text-gray-500'}`}
+                >
+                  <X size={18} />
+                </button>
+              </div>
+
+              {/* Mode 1: Quick Verified Google Maps Campus Spots */}
+              <div className="mb-4">
+                <label className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400 mb-2 block">
+                  Select Your Current Campus Spot (Google Maps Verified):
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-52 overflow-y-auto pr-1">
+                  {GOOGLE_MAPS_PRESETS.map((preset, idx) => (
+                    <button
+                      key={idx}
+                      onClick={() => applyCustomGps(preset.lat, preset.lng, preset.label)}
+                      className={`p-2.5 rounded-xl border text-left transition flex items-start gap-2.5 active:scale-98 ${
+                        isDark
+                          ? 'bg-gray-800/60 hover:bg-gray-800 border-gray-700 text-gray-200 hover:border-blue-500/50'
+                          : 'bg-gray-50 hover:bg-blue-50/50 border-gray-200 text-gray-800 hover:border-blue-300'
+                      }`}
+                    >
+                      <span className="text-lg mt-0.5">{preset.icon}</span>
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-bold truncate">{preset.label}</p>
+                        <p className="text-[10px] text-gray-500 dark:text-gray-400 truncate">{preset.desc}</p>
+                        <p className="text-[9px] font-mono text-blue-400 mt-0.5">
+                          {preset.lat.toFixed(5)}°N, {preset.lng.toFixed(5)}°E
+                        </p>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Mode 2: Custom Google Maps Coordinates Input */}
+              <div className="mb-4 pt-3 border-t border-gray-200 dark:border-gray-800">
+                <label className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400 mb-1.5 block">
+                  Or Paste Google Maps Coordinates / Link:
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={customCoordsInput}
+                    onChange={(e) => { setCustomCoordsInput(e.target.value); setCustomCoordsError(null); }}
+                    placeholder="e.g. 21.212922, 78.973213 or Google Maps URL"
+                    className={`flex-1 px-3 py-2 text-xs rounded-xl border outline-none font-mono ${
+                      isDark
+                        ? 'bg-gray-800 border-gray-700 text-white placeholder-gray-500 focus:border-blue-500'
+                        : 'bg-gray-50 border-gray-200 text-gray-900 placeholder-gray-400 focus:border-blue-500'
+                    }`}
+                  />
+                  <button
+                    onClick={handleApplyCustomCoords}
+                    className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-xl transition active:scale-95"
+                  >
+                    Apply
+                  </button>
+                </div>
+                {customCoordsError && (
+                  <p className="text-[11px] text-rose-500 mt-1 font-medium">{customCoordsError}</p>
+                )}
+              </div>
+
+              {/* Mode 3: Hardware GPS / Mobile Sensor Trigger */}
+              <div className="pt-3 border-t border-gray-200 dark:border-gray-800 flex flex-col sm:flex-row items-center justify-between gap-2">
+                <button
+                  onClick={() => {
+                    setIsGpsModalOpen(false);
+                    startGpsTracking();
+                  }}
+                  className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center justify-center gap-2 transition active:scale-95"
+                >
+                  <Crosshair size={14} />
+                  <span>Use Device Hardware GPS (Live Walk)</span>
+                </button>
+
+                <a
+                  href="https://www.google.com/maps/search/?api=1&query=S.B.+Jain+Institute+of+Technology,+Management+&+Research,+Nagpur"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-[11px] text-blue-400 hover:underline flex items-center gap-1 font-medium"
+                >
+                  <span>Open SB Jain on Google Maps</span>
+                  <ArrowRight size={10} />
+                </a>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* ═══ Destination Arrival Modal Alert ═══ */}
       <AnimatePresence>
         {isArrived && (
@@ -1398,9 +1835,8 @@ const CampusMap: React.FC = () => {
               initial={{ scale: 0.9, opacity: 0, y: 20 }}
               animate={{ scale: 1, opacity: 1, y: 0 }}
               exit={{ scale: 0.9, opacity: 0, y: 20 }}
-              className={`w-full max-w-sm rounded-3xl p-6 text-center shadow-2xl border ${
-                isDark ? 'bg-gray-900 border-gray-700 text-white' : 'bg-white border-gray-200 text-gray-900'
-              }`}
+              className={`w-full max-w-sm rounded-3xl p-6 text-center shadow-2xl border ${isDark ? 'bg-gray-900 border-gray-700 text-white' : 'bg-white border-gray-200 text-gray-900'
+                }`}
             >
               <div className="w-16 h-16 mx-auto mb-4 rounded-full bg-emerald-500/20 text-emerald-500 flex items-center justify-center text-3xl shadow-lg ring-8 ring-emerald-500/10">
                 🎉

@@ -2057,9 +2057,10 @@
       if (customStartPos && customStartPos.isVector3) {
         startPos = customStartPos.clone();
         startDoorPos = startPos.clone();
-        startNodeKey = findNearestNode(startPos, floorLevel, targetBlock);
+        const curFl = (currentCursorFloor !== undefined && currentCursorFloor !== null) ? currentCursorFloor : 0;
+        startNodeKey = findNearestNode(startPos, curFl, null);
         if (navNodes[startNodeKey]) {
-          startBlock = navNodes[startNodeKey].block || "F";
+          startBlock = navNodes[startNodeKey].block || "GROUND";
           startFloor = navNodes[startNodeKey].floor || 0;
         }
       } else {
@@ -2639,6 +2640,12 @@
       return bestY + 0.15;
     }
 
+    let targetCursorPos = null;
+    let targetCursorRotation = null;
+    let targetAccuracyMeters = 5;
+    let isFollowUserMode = false;
+    let lastUserGpsPos = null;
+
     function updateUserGPSMarker(x, z, accuracy, heading, yOverride, angleOverride) {
       const cursor = getOrCreateGoogleMapsCursor();
       cursor.visible = true;
@@ -2676,16 +2683,30 @@
 
       const targetPos = new THREE.Vector3(x, currentY, z);
       currentLiveUserPos = targetPos.clone();
-      cursor.position.copy(targetPos);
 
-      // Orientation: angleOverride, or compass heading (deg), or keep current
-      if (angleOverride !== undefined && angleOverride !== null) {
-        cursor.rotation.y = angleOverride;
-      } else if (heading !== undefined && heading !== null && !isNaN(heading)) {
-        cursor.rotation.y = Math.PI - (heading * Math.PI / 180);
+      if (!targetCursorPos) {
+        cursor.position.copy(targetPos);
+        targetCursorPos = targetPos.clone();
+      } else {
+        targetCursorPos = targetPos;
       }
+      targetAccuracyMeters = accuracy || 5;
 
-      // Dynamic path trimming: Erase all path behind user in real time
+      // Orientation: angleOverride, or compass heading (deg), or movement delta
+      if (angleOverride !== undefined && angleOverride !== null) {
+        targetCursorRotation = angleOverride;
+      } else if (heading !== undefined && heading !== null && !isNaN(heading)) {
+        targetCursorRotation = Math.PI - (heading * Math.PI / 180);
+      } else if (lastUserGpsPos) {
+        const dx = x - lastUserGpsPos.x;
+        const dz = z - lastUserGpsPos.z;
+        if (dx * dx + dz * dz > 0.25) {
+          targetCursorRotation = Math.atan2(dx, dz);
+        }
+      }
+      lastUserGpsPos = { x: x, z: z };
+
+      // Dynamic path trimming immediately on marker update
       if (isPathVisible && currentRouteFullPoints && currentRouteFullPoints.length >= 2) {
         trimRouteBehindUser(targetPos);
       }
@@ -2723,8 +2744,11 @@
         }
       }
 
-      if (bestSegIdx > currentRouteProgressIdx || (bestSegIdx === currentRouteProgressIdx && bestT > 0.05)) {
-        currentRouteProgressIdx = bestSegIdx;
+      // Only advance progress if user is reasonably close to the path (< 20m) and progressing forward
+      if (minDistance <= 20 && bestSegIdx <= currentRouteProgressIdx + 2) {
+        if (bestSegIdx > currentRouteProgressIdx || (bestSegIdx === currentRouteProgressIdx && bestT > 0.05)) {
+          currentRouteProgressIdx = bestSegIdx;
+        }
       }
 
       // Reconstruct forward path starting at current cursor position
@@ -2902,7 +2926,7 @@
         }
 
         var isLiveGpsRoute = e.data.useLiveGps || (e.data.from && e.data.from.id === 'LIVE_GPS');
-        var livePos = isLiveGpsRoute && currentLiveUserPos ? currentLiveUserPos : null;
+        var livePos = isLiveGpsRoute && currentLiveUserPos ? currentLiveUserPos : (isLiveGpsRoute && e.data.coords ? new THREE.Vector3(e.data.coords.x, 0.55, e.data.coords.z) : null);
 
         render3DGreenPath(block, floor, name, cabin, startLoc, srcBlock, startName, livePos);
       } else if (e.data.type === 'UPDATE_GPS_POSITION') {
@@ -2911,6 +2935,19 @@
         var accuracyMeters = e.data.accuracy || 5;
         var headingDeg = e.data.heading !== undefined ? e.data.heading : null;
         updateUserGPSMarker(gpsX, gpsZ, accuracyMeters, headingDeg);
+      } else if (e.data.type === 'UPDATE_COMPASS_HEADING') {
+        if (e.data.heading !== undefined && !isNaN(e.data.heading)) {
+          targetCursorRotation = Math.PI - (e.data.heading * Math.PI / 180);
+        }
+      } else if (e.data.type === 'SET_FOLLOW_USER') {
+        isFollowUserMode = !!e.data.enabled;
+      } else if (e.data.type === 'RECENTER_USER') {
+        const cursor = googleMapsCursorGroup || getOrCreateGoogleMapsCursor();
+        smoothFlyCamera(
+          cursor.position.clone().add(new THREE.Vector3(0, 38, 48)),
+          cursor.position
+        );
+        isFollowUserMode = true;
       }
     });
 
@@ -2942,6 +2979,21 @@
 
       controls.update();
 
+      // Smooth 60 FPS real-time interpolation for GPS Cursor
+      if (googleMapsCursorGroup && targetCursorPos) {
+        googleMapsCursorGroup.position.lerp(targetCursorPos, 0.16);
+
+        if (targetCursorRotation !== null && !isNaN(targetCursorRotation)) {
+          let diff = targetCursorRotation - googleMapsCursorGroup.rotation.y;
+          diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+          googleMapsCursorGroup.rotation.y += diff * 0.14;
+        }
+
+        if (isFollowUserMode && !isCameraAnimating) {
+          controls.target.lerp(googleMapsCursorGroup.position, 0.08);
+        }
+      }
+
       if (isPathVisible && activeCurve && pulseOrbs.length > 0) {
         pulseOrbs.forEach((orb) => {
           orb.userData.progress = (orb.userData.progress + 0.006) % 1.0;
@@ -2959,9 +3011,11 @@
       }
       if (cursorPulseRing) {
         cursorPulseRing.rotation.z += 0.02;
-        const pulse = (Date.now() % 1800) / 1800;
-        cursorPulseRing.scale.set(1 + pulse * 0.7, 1 + pulse * 0.7, 1);
-        cursorPulseRing.material.opacity = 0.5 * (1 - pulse);
+        const pulse = (Date.now() % 1600) / 1600;
+        const baseRadius = Math.max(2.5, Math.min(22, (targetAccuracyMeters || 5) * 0.5));
+        const ringScale = baseRadius / 3.0;
+        cursorPulseRing.scale.set(ringScale * (1 + pulse * 0.28), ringScale * (1 + pulse * 0.28), 1);
+        cursorPulseRing.material.opacity = 0.45 * (1 - pulse);
       }
 
       renderer.render(scene, camera);
