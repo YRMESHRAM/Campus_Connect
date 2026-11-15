@@ -2413,10 +2413,8 @@
         }
       }
 
-      // Automatically frame route in viewport if not continuously updating live GPS
-      if (!customStartPos) {
-        frameRoute(routeResult.points);
-      }
+      // Automatically frame route in viewport from user live position to destination
+      frameRoute(routeResult.points);
     }
 
     const views = { iso: { pos: [95, 75, 95], tgt: [6, 4, 6] }, top: { pos: [6, 175, 10], tgt: [6, 0, 6] }, fl: { pos: [-95, 55, 105], tgt: [4, 4, 6] }, fr: { pos: [115, 52, 95], tgt: [4, 4, 6] } };
@@ -2687,6 +2685,12 @@
       if (!targetCursorPos) {
         cursor.position.copy(targetPos);
         targetCursorPos = targetPos.clone();
+        if (!isPathVisible) {
+          smoothFlyCamera(
+            targetPos.clone().add(new THREE.Vector3(0, 36, 44)),
+            targetPos
+          );
+        }
       } else {
         targetCursorPos = targetPos;
       }

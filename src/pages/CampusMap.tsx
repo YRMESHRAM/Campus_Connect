@@ -23,6 +23,7 @@ import {
   RefreshCw,
   CheckCircle2,
   AlertTriangle,
+  ExternalLink,
 } from 'lucide-react';
 import Fuse from 'fuse.js';
 import { useTheme } from '../context/ThemeContext';
@@ -212,6 +213,7 @@ const CampusMap: React.FC = () => {
   const [gpsStatus, setGpsStatus] = useState<'idle' | 'acquiring' | 'active' | 'denied' | 'error' | 'simulated'>('idle');
   const [gpsErrorMessage, setGpsErrorMessage] = useState<string | null>(null);
   const [isFollowingUser, setIsFollowingUser] = useState(true);
+  const [showGoogleMapPip, setShowGoogleMapPip] = useState(false);
   const [isGpsModalOpen, setIsGpsModalOpen] = useState(false);
   const [customCoordsInput, setCustomCoordsInput] = useState('');
   const [customCoordsError, setCustomCoordsError] = useState<string | null>(null);
@@ -238,28 +240,29 @@ const CampusMap: React.FC = () => {
   }, []);
 
   // Update From location when GPS updates (avoiding route rebuilds on every coordinate tick)
-  const updateFromPlaceWithGps = useCallback((pos: GPSPosition, isSimulated = false) => {
+  const updateFromPlaceWithGps = useCallback((pos: GPSPosition, isSimulated = false, forceUpdate = false) => {
     const projection = projectToCampus(pos.lat, pos.lng);
     const nearest = findNearestLandmark(pos.lat, pos.lng);
+    const isWithin = isWithinCampus(pos.lat, pos.lng);
 
     setFromPlace((prev) => {
-      // User manually selected a specific non-GPS room/place: retain user's choice
-      if (prev && prev.id !== 'LIVE_GPS') return prev;
-      // If already LIVE_GPS, keep the exact same object reference so useEffect([fromPlace]) does NOT re-run
-      if (prev && prev.id === 'LIVE_GPS') return prev;
+      // If user manually chose a specific non-GPS room/place and this isn't an explicit GPS activation, keep user's choice
+      if (!forceUpdate && prev && prev.id !== 'LIVE_GPS' && prev.id !== 'MAIN_GATE') return prev;
+      // If already LIVE_GPS and not forced, keep reference so route doesn't re-render/flash on each tick
+      if (!forceUpdate && prev && prev.id === 'LIVE_GPS') return prev;
 
       return {
         id: 'LIVE_GPS',
         key: nearest.landmark.id,
-        name: isSimulated ? '🔵 Simulated GPS Walking' : '🔵 Live GPS Location',
+        name: isSimulated ? '🔵 Simulated Walking' : '📍 My Live Location (Google Maps)',
         type: 'gate',
         block: nearest.landmark.block,
         floor: nearest.landmark.floor,
         floorLabel: 'Ground Floor',
-        icon: '🔵',
-        subtitle: projection.isClamped
-          ? `Main Gate (${(projection.distanceToCampus / 1000).toFixed(1)} km outside campus)`
-          : `Near ${nearest.landmark.name}`
+        icon: '📍',
+        subtitle: isWithin
+          ? `${pos.lat.toFixed(5)}°N, ${pos.lng.toFixed(5)}°E · Near ${nearest.landmark.name}`
+          : `Main Gate Entry (${(projection.distanceToCampus / 1000).toFixed(1)} km to campus)`
       };
     });
 
@@ -275,9 +278,7 @@ const CampusMap: React.FC = () => {
 
     if (!('geolocation' in navigator)) {
       setGpsStatus('error');
-      setGpsErrorMessage('Geolocation is not supported by your browser. Defaulting to Main Gate.');
-      const mainGate = standardPlaces.find(p => p.id === 'MAIN_GATE') || standardPlaces[0];
-      setFromPlace(mainGate);
+      setGpsErrorMessage('Geolocation is not supported by your browser.');
       return;
     }
 
@@ -301,15 +302,25 @@ const CampusMap: React.FC = () => {
         latestGpsPositionRef.current = smoothedPos;
         setGpsPosition(smoothedPos);
         setGpsStatus('active');
-        updateFromPlaceWithGps(smoothedPos, false);
+        updateFromPlaceWithGps(smoothedPos, false, true); // Force update starting place to Live Location
+        try {
+          iframeRef.current?.contentWindow?.postMessage({ type: 'RECENTER_USER' }, '*');
+        } catch (_) { }
       },
       (err) => {
         console.warn('Initial GPS check:', err.message);
+        if (err.code === err.PERMISSION_DENIED) {
+          setGpsStatus('denied');
+          setGpsErrorMessage('Location permission denied. Please allow location access in your browser.');
+        } else {
+          setGpsStatus('error');
+          setGpsErrorMessage(err.message || 'Unable to retrieve GPS location.');
+        }
       },
       {
         enableHighAccuracy: true,
         timeout: 10000,
-        maximumAge: 3000
+        maximumAge: 0
       }
     );
 
@@ -329,23 +340,17 @@ const CampusMap: React.FC = () => {
         latestGpsPositionRef.current = smoothedPos;
         setGpsPosition(smoothedPos);
         setGpsStatus('active');
-        updateFromPlaceWithGps(smoothedPos, false);
+        updateFromPlaceWithGps(smoothedPos, false, false);
       },
       (err) => {
         console.warn('GPS Error:', err.message);
         if (err.code === err.PERMISSION_DENIED) {
           setGpsStatus('denied');
-          setGpsErrorMessage('Location permission denied. Defaulting to Main Gate.');
+          setGpsErrorMessage('Location permission denied. Please allow location access.');
         } else {
           setGpsStatus('error');
-          setGpsErrorMessage(err.message || 'Unable to retrieve GPS location. Defaulting to Main Gate.');
+          setGpsErrorMessage(err.message || 'GPS tracking error.');
         }
-        setFromPlace((prevFrom) => {
-          if (!prevFrom || prevFrom.id === 'LIVE_GPS') {
-            return standardPlaces.find(p => p.id === 'MAIN_GATE') || standardPlaces[0];
-          }
-          return prevFrom;
-        });
       },
       {
         enableHighAccuracy: true,
@@ -1194,11 +1199,10 @@ const CampusMap: React.FC = () => {
               <button
                 onClick={() => setIsGpsModalOpen(true)}
                 title="Calibrate GPS location with Google Maps"
-                className={`flex-1 lg:flex-none px-3.5 py-2.5 sm:py-3 rounded-xl sm:rounded-2xl border shadow-sm transition-all active:scale-95 flex items-center justify-center gap-1.5 text-xs font-bold ${
-                  isDark
-                    ? 'bg-gray-800 border-gray-700 text-emerald-400 hover:bg-gray-700'
-                    : 'bg-white border-gray-200 text-emerald-600 hover:bg-gray-50'
-                }`}
+                className={`flex-1 lg:flex-none px-3.5 py-2.5 sm:py-3 rounded-xl sm:rounded-2xl border shadow-sm transition-all active:scale-95 flex items-center justify-center gap-1.5 text-xs font-bold ${isDark
+                  ? 'bg-gray-800 border-gray-700 text-emerald-400 hover:bg-gray-700'
+                  : 'bg-white border-gray-200 text-emerald-600 hover:bg-gray-50'
+                  }`}
               >
                 <MapPin size={15} />
                 <span>Google Maps GPS</span>
@@ -1239,6 +1243,39 @@ const CampusMap: React.FC = () => {
             </div>
 
           </div>
+
+          {/* ─── PERMISSION CALL-TO-ACTION BANNER WHEN GPS NOT ACTIVE ─── */}
+          {(gpsStatus === 'idle' || gpsStatus === 'denied') && (
+            <div className={`mt-3 p-3 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
+              isDark ? 'bg-blue-950/30 border-blue-500/30 text-blue-200' : 'bg-blue-50/80 border-blue-200 text-blue-900'
+            }`}>
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-blue-500 text-white flex items-center justify-center shrink-0 shadow-md">
+                  <Navigation size={16} className="rotate-45" />
+                </div>
+                <div>
+                  <p className="font-bold text-xs sm:text-sm flex items-center gap-1.5">
+                    <span>Use Google Maps Live Location</span>
+                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-blue-500/20 text-blue-400 border border-blue-500/30 font-semibold">Real-time</span>
+                  </p>
+                  <p className="text-[11px] opacity-75">
+                    {gpsStatus === 'denied'
+                      ? 'Location was denied. Please allow location access in your browser to navigate in real time.'
+                      : 'Grant location permission to fetch your live position and show the walking route.'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={startGpsTracking}
+                  className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-md shadow-blue-500/20 transition active:scale-95 flex items-center gap-1.5"
+                >
+                  <Crosshair size={13} />
+                  <span>Allow & Fetch My Live Location</span>
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* ─── LIVE GPS TELEMETRY & STATUS BANNER ─── */}
           <AnimatePresence>
@@ -1411,28 +1448,90 @@ const CampusMap: React.FC = () => {
 
                 <button
                   onClick={handleRecenterUser}
-                  className={`p-2 sm:p-2.5 rounded-xl shadow-lg transition-all backdrop-blur-md active:scale-95 ${
-                    isFollowingUser && (gpsStatus === 'active' || gpsStatus === 'simulated')
-                      ? 'bg-blue-600 text-white shadow-blue-500/40 border border-blue-400'
-                      : isDark
+                  className={`p-2 sm:p-2.5 rounded-xl shadow-lg transition-all backdrop-blur-md active:scale-95 ${isFollowingUser && (gpsStatus === 'active' || gpsStatus === 'simulated')
+                    ? 'bg-blue-600 text-white shadow-blue-500/40 border border-blue-400'
+                    : isDark
                       ? 'bg-gray-800/90 text-blue-400 hover:bg-gray-700'
                       : 'bg-white/90 text-blue-600 hover:bg-white'
-                  }`}
+                    }`}
                   title="Recenter camera on your GPS location"
                 >
                   <Navigation size={16} className="rotate-45" />
                 </button>
 
                 <button
-                  onClick={() => setIsGpsModalOpen(true)}
+                  onClick={() => setShowGoogleMapPip(prev => !prev)}
                   className={`p-2 sm:p-2.5 rounded-xl shadow-lg transition-all backdrop-blur-md active:scale-95 ${
-                    isDark ? 'bg-gray-800/90 text-emerald-400 hover:bg-gray-700' : 'bg-white/90 text-emerald-600 hover:bg-white'
+                    showGoogleMapPip
+                      ? 'bg-rose-600 text-white shadow-rose-500/40 border border-rose-400'
+                      : isDark
+                      ? 'bg-gray-800/90 text-rose-400 hover:bg-gray-700'
+                      : 'bg-white/90 text-rose-600 hover:bg-white'
                   }`}
-                  title="Google Maps Accurate GPS Pinpoint"
+                  title={showGoogleMapPip ? 'Hide Google Maps satellite preview' : 'View live Google Map satellite sync'}
                 >
                   <MapPin size={16} />
                 </button>
+
+                <button
+                  onClick={() => setIsGpsModalOpen(true)}
+                  className={`p-2 sm:p-2.5 rounded-xl shadow-lg transition-all backdrop-blur-md active:scale-95 ${isDark ? 'bg-gray-800/90 text-emerald-400 hover:bg-gray-700' : 'bg-white/90 text-emerald-600 hover:bg-white'
+                    }`}
+                  title="Calibrate GPS Location with Google Maps"
+                >
+                  <Compass size={16} />
+                </button>
               </div>
+
+              {/* Floating Google Map Live Picture-in-Picture (PIP) Window */}
+              <AnimatePresence>
+                {showGoogleMapPip && (
+                  <motion.div
+                    initial={{ opacity: 0, scale: 0.9, y: 15 }}
+                    animate={{ opacity: 1, scale: 1, y: 0 }}
+                    exit={{ opacity: 0, scale: 0.9, y: 15 }}
+                    className="absolute right-3 bottom-12 sm:right-4 sm:bottom-14 z-30 w-72 sm:w-80 h-52 sm:h-56 rounded-2xl shadow-2xl border border-white/20 overflow-hidden bg-slate-900 flex flex-col"
+                  >
+                    {/* Header */}
+                    <div className="px-3 py-2 bg-slate-800/95 backdrop-blur-md border-b border-white/10 flex items-center justify-between">
+                      <div className="flex items-center gap-1.5 text-xs font-bold text-white">
+                        <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
+                        <span>Google Maps Live Sync</span>
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <a
+                          href={`https://www.google.com/maps?q=${gpsPosition ? gpsPosition.lat : CAMPUS_GPS_CENTER.lat},${gpsPosition ? gpsPosition.lng : CAMPUS_GPS_CENTER.lng}&z=19`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title="Open full Google Maps in new tab"
+                          className="p-1 hover:bg-slate-700 text-gray-300 rounded-lg transition"
+                        >
+                          <ExternalLink size={13} />
+                        </a>
+                        <button
+                          onClick={() => setShowGoogleMapPip(false)}
+                          className="p-1 hover:bg-slate-700 text-gray-300 rounded-lg transition"
+                        >
+                          <X size={14} />
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Google Map Embedded Iframe */}
+                    <div className="relative flex-1 w-full bg-slate-950">
+                      <iframe
+                        title="Google Maps Satellite"
+                        src={`https://maps.google.com/maps?q=${gpsPosition ? gpsPosition.lat : CAMPUS_GPS_CENTER.lat},${gpsPosition ? gpsPosition.lng : CAMPUS_GPS_CENTER.lng}&z=18&t=k&output=embed`}
+                        className="w-full h-full border-0"
+                        loading="lazy"
+                      />
+                      <div className="absolute left-2 bottom-2 px-2 py-0.5 rounded-md bg-black/80 backdrop-blur-sm text-[9px] text-white font-mono pointer-events-none">
+                        📍 {gpsPosition ? `${gpsPosition.lat.toFixed(5)}°N, ${gpsPosition.lng.toFixed(5)}°E` : 'SBJITMR Campus'}
+                      </div>
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
 
               {/* Floating Active Route Badge on Map — only when navigating */}
               {isNavigating && (
@@ -1711,9 +1810,8 @@ const CampusMap: React.FC = () => {
               animate={{ scale: 1, opacity: 1, y: 0 }}
               exit={{ scale: 0.95, opacity: 0, y: 15 }}
               onClick={(e) => e.stopPropagation()}
-              className={`w-full max-w-lg rounded-3xl p-5 sm:p-6 shadow-2xl border ${
-                isDark ? 'bg-gray-900 border-gray-700 text-white' : 'bg-white border-gray-200 text-gray-900'
-              }`}
+              className={`w-full max-w-lg rounded-3xl p-5 sm:p-6 shadow-2xl border ${isDark ? 'bg-gray-900 border-gray-700 text-white' : 'bg-white border-gray-200 text-gray-900'
+                }`}
             >
               {/* Header */}
               <div className="flex items-center justify-between mb-4 pb-3 border-b border-gray-200 dark:border-gray-800">
@@ -1746,11 +1844,10 @@ const CampusMap: React.FC = () => {
                     <button
                       key={idx}
                       onClick={() => applyCustomGps(preset.lat, preset.lng, preset.label)}
-                      className={`p-2.5 rounded-xl border text-left transition flex items-start gap-2.5 active:scale-98 ${
-                        isDark
-                          ? 'bg-gray-800/60 hover:bg-gray-800 border-gray-700 text-gray-200 hover:border-blue-500/50'
-                          : 'bg-gray-50 hover:bg-blue-50/50 border-gray-200 text-gray-800 hover:border-blue-300'
-                      }`}
+                      className={`p-2.5 rounded-xl border text-left transition flex items-start gap-2.5 active:scale-98 ${isDark
+                        ? 'bg-gray-800/60 hover:bg-gray-800 border-gray-700 text-gray-200 hover:border-blue-500/50'
+                        : 'bg-gray-50 hover:bg-blue-50/50 border-gray-200 text-gray-800 hover:border-blue-300'
+                        }`}
                     >
                       <span className="text-lg mt-0.5">{preset.icon}</span>
                       <div className="min-w-0 flex-1">
@@ -1776,11 +1873,10 @@ const CampusMap: React.FC = () => {
                     value={customCoordsInput}
                     onChange={(e) => { setCustomCoordsInput(e.target.value); setCustomCoordsError(null); }}
                     placeholder="e.g. 21.212922, 78.973213 or Google Maps URL"
-                    className={`flex-1 px-3 py-2 text-xs rounded-xl border outline-none font-mono ${
-                      isDark
-                        ? 'bg-gray-800 border-gray-700 text-white placeholder-gray-500 focus:border-blue-500'
-                        : 'bg-gray-50 border-gray-200 text-gray-900 placeholder-gray-400 focus:border-blue-500'
-                    }`}
+                    className={`flex-1 px-3 py-2 text-xs rounded-xl border outline-none font-mono ${isDark
+                      ? 'bg-gray-800 border-gray-700 text-white placeholder-gray-500 focus:border-blue-500'
+                      : 'bg-gray-50 border-gray-200 text-gray-900 placeholder-gray-400 focus:border-blue-500'
+                      }`}
                   />
                   <button
                     onClick={handleApplyCustomCoords}
