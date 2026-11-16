@@ -1246,9 +1246,8 @@ const CampusMap: React.FC = () => {
 
           {/* ─── PERMISSION CALL-TO-ACTION BANNER WHEN GPS NOT ACTIVE ─── */}
           {(gpsStatus === 'idle' || gpsStatus === 'denied') && (
-            <div className={`mt-3 p-3 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
-              isDark ? 'bg-blue-950/30 border-blue-500/30 text-blue-200' : 'bg-blue-50/80 border-blue-200 text-blue-900'
-            }`}>
+            <div className={`mt-3 p-3 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${isDark ? 'bg-blue-950/30 border-blue-500/30 text-blue-200' : 'bg-blue-50/80 border-blue-200 text-blue-900'
+              }`}>
               <div className="flex items-center gap-2.5">
                 <div className="w-8 h-8 rounded-xl bg-blue-500 text-white flex items-center justify-center shrink-0 shadow-md">
                   <Navigation size={16} className="rotate-45" />
@@ -1461,13 +1460,12 @@ const CampusMap: React.FC = () => {
 
                 <button
                   onClick={() => setShowGoogleMapPip(prev => !prev)}
-                  className={`p-2 sm:p-2.5 rounded-xl shadow-lg transition-all backdrop-blur-md active:scale-95 ${
-                    showGoogleMapPip
-                      ? 'bg-rose-600 text-white shadow-rose-500/40 border border-rose-400'
-                      : isDark
+                  className={`p-2 sm:p-2.5 rounded-xl shadow-lg transition-all backdrop-blur-md active:scale-95 ${showGoogleMapPip
+                    ? 'bg-rose-600 text-white shadow-rose-500/40 border border-rose-400'
+                    : isDark
                       ? 'bg-gray-800/90 text-rose-400 hover:bg-gray-700'
                       : 'bg-white/90 text-rose-600 hover:bg-white'
-                  }`}
+                    }`}
                   title={showGoogleMapPip ? 'Hide Google Maps satellite preview' : 'View live Google Map satellite sync'}
                 >
                   <MapPin size={16} />
