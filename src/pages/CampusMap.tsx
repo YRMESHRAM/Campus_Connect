@@ -30,17 +30,19 @@ import { useTheme } from '../context/ThemeContext';
 import Layout from '../components/Layout';
 import { fetchFacultyFromSupabase, getCachedFacultyData } from '../utils/facultyStore';
 import {
-  gpsToCampusCoords,
   campusCoordsToGps,
   findNearestLandmark,
   isWithinCampus,
   projectToCampus,
   calculateDistanceMeters,
-  GPSPositionFilter,
   CAMPUS_GPS_CENTER,
   GPSPosition,
   parseCoordinates,
 } from '../utils/gpsUtils';
+import {
+  PrecisionLocationEngine,
+  LocationDiagnostics,
+} from '../utils/precisionLocation';
 
 import { PlaceItem, standardPlaces } from '../data/campusPlaces';
 export type { PlaceItem };
@@ -212,15 +214,16 @@ const CampusMap: React.FC = () => {
   const [gpsPosition, setGpsPosition] = useState<GPSPosition | null>(null);
   const [gpsStatus, setGpsStatus] = useState<'idle' | 'acquiring' | 'active' | 'denied' | 'error' | 'simulated'>('idle');
   const [gpsErrorMessage, setGpsErrorMessage] = useState<string | null>(null);
+  const [locationDiagnostics, setLocationDiagnostics] = useState<LocationDiagnostics | null>(null);
   const [isFollowingUser, setIsFollowingUser] = useState(true);
   const [showGoogleMapPip, setShowGoogleMapPip] = useState(false);
   const [isGpsModalOpen, setIsGpsModalOpen] = useState(false);
   const [customCoordsInput, setCustomCoordsInput] = useState('');
   const [customCoordsError, setCustomCoordsError] = useState<string | null>(null);
-  const watchIdRef = useRef<number | null>(null);
   const simTimerRef = useRef<any>(null);
   const latestGpsPositionRef = useRef<GPSPosition | null>(null);
-  const gpsFilterRef = useRef(new GPSPositionFilter(0.45));
+  const anchoredAccuracyRef = useRef<number>(Infinity);
+  const precisionEngineRef = useRef<PrecisionLocationEngine | null>(null);
 
   // Send GPS Position to 3D Iframe with smoothing & projection
   const sendGpsToIframe = useCallback((pos: GPSPosition) => {
@@ -231,6 +234,8 @@ const CampusMap: React.FC = () => {
         lat: pos.lat,
         lng: pos.lng,
         accuracy: pos.accuracy,
+        providerLabel: pos.providerLabel,
+        quality: pos.quality,
         x: projection.x,
         z: projection.z,
         heading: pos.heading,
@@ -239,29 +244,40 @@ const CampusMap: React.FC = () => {
     } catch (_) { }
   }, []);
 
-  // Update From location when GPS updates (avoiding route rebuilds on every coordinate tick)
+  // Update From location when GPS updates (avoiding route rebuilds on minor walking ticks,
+  // but upgrading the anchor if a coarse initial fix improves to a high-precision GNSS lock)
   const updateFromPlaceWithGps = useCallback((pos: GPSPosition, isSimulated = false, forceUpdate = false) => {
     const projection = projectToCampus(pos.lat, pos.lng);
     const nearest = findNearestLandmark(pos.lat, pos.lng);
     const isWithin = isWithinCampus(pos.lat, pos.lng);
 
+    const shouldUpgradeCoarseAnchor =
+      !isSimulated &&
+      anchoredAccuracyRef.current > 30 &&
+      pos.accuracy <= 22;
+
+    if (forceUpdate || shouldUpgradeCoarseAnchor) {
+      anchoredAccuracyRef.current = pos.accuracy;
+    }
+
     setFromPlace((prev) => {
       // If user manually chose a specific non-GPS room/place and this isn't an explicit GPS activation, keep user's choice
       if (!forceUpdate && prev && prev.id !== 'LIVE_GPS' && prev.id !== 'MAIN_GATE') return prev;
-      // If already LIVE_GPS and not forced, keep reference so route doesn't re-render/flash on each tick
-      if (!forceUpdate && prev && prev.id === 'LIVE_GPS') return prev;
+      // If already LIVE_GPS, keep reference unless we just upgraded from a coarse fix to a true GNSS lock
+      if (!forceUpdate && !shouldUpgradeCoarseAnchor && prev && prev.id === 'LIVE_GPS') return prev;
 
+      anchoredAccuracyRef.current = pos.accuracy;
       return {
         id: 'LIVE_GPS',
         key: nearest.landmark.id,
-        name: isSimulated ? '🔵 Simulated Walking' : '📍 My Live Location (Google Maps)',
+        name: isSimulated ? '🔵 Simulated Walking' : '📍 My Live Location (Precision GPS)',
         type: 'gate',
         block: nearest.landmark.block,
         floor: nearest.landmark.floor,
         floorLabel: 'Ground Floor',
         icon: '📍',
         subtitle: isWithin
-          ? `${pos.lat.toFixed(5)}°N, ${pos.lng.toFixed(5)}°E · Near ${nearest.landmark.name}`
+          ? `${pos.lat.toFixed(6)}°N, ${pos.lng.toFixed(6)}°E · ±${Math.round(pos.accuracy)}m · Near ${nearest.landmark.name}`
           : `Main Gate Entry (${(projection.distanceToCampus / 1000).toFixed(1)} km to campus)`
       };
     });
@@ -269,113 +285,69 @@ const CampusMap: React.FC = () => {
     sendGpsToIframe(pos);
   }, [sendGpsToIframe]);
 
-  // Start Real Browser Geolocation Watch Position with filtering
+  // Lazily instantiate Multi-Provider Precision Location Engine
+  const getPrecisionEngine = useCallback(() => {
+    if (!precisionEngineRef.current) {
+      precisionEngineRef.current = new PrecisionLocationEngine({
+        onPosition: (pos, diag) => {
+          const isFirstLock = latestGpsPositionRef.current === null;
+          latestGpsPositionRef.current = pos;
+          setGpsPosition(pos);
+          setLocationDiagnostics(diag);
+          setGpsStatus('active');
+          updateFromPlaceWithGps(pos, false, isFirstLock);
+          if (isFirstLock) {
+            try {
+              iframeRef.current?.contentWindow?.postMessage({ type: 'RECENTER_USER' }, '*');
+            } catch (_) { }
+          }
+        },
+        onStatusChange: (status, errMsg) => {
+          setGpsStatus(status);
+          setGpsErrorMessage(errMsg ?? null);
+        },
+        onHeading: (headingDeg) => {
+          try {
+            iframeRef.current?.contentWindow?.postMessage({
+              type: 'UPDATE_COMPASS_HEADING',
+              heading: headingDeg
+            }, '*');
+          } catch (_) { }
+        },
+        onDiagnostics: (diag) => {
+          setLocationDiagnostics(diag);
+        },
+      });
+    }
+    return precisionEngineRef.current;
+  }, [updateFromPlaceWithGps]);
+
+  // Start Multi-Provider High-Accuracy Location Tracking
   const startGpsTracking = useCallback(() => {
     if (simTimerRef.current) {
       clearInterval(simTimerRef.current);
       simTimerRef.current = null;
     }
 
-    if (!('geolocation' in navigator)) {
-      setGpsStatus('error');
-      setGpsErrorMessage('Geolocation is not supported by your browser.');
-      return;
-    }
-
-    setGpsStatus('acquiring');
-    setGpsErrorMessage(null);
-    gpsFilterRef.current.reset();
-
-    // 1. Initial quick fix to locate user immediately
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const rawPos: GPSPosition = {
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-          accuracy: Math.round(pos.coords.accuracy || 8),
-          altitude: pos.coords.altitude,
-          heading: pos.coords.heading,
-          speed: pos.coords.speed,
-          timestamp: pos.timestamp || Date.now()
-        };
-        const smoothedPos = gpsFilterRef.current.filter(rawPos);
-        latestGpsPositionRef.current = smoothedPos;
-        setGpsPosition(smoothedPos);
-        setGpsStatus('active');
-        updateFromPlaceWithGps(smoothedPos, false, true); // Force update starting place to Live Location
-        try {
-          iframeRef.current?.contentWindow?.postMessage({ type: 'RECENTER_USER' }, '*');
-        } catch (_) { }
-      },
-      (err) => {
-        console.warn('Initial GPS check:', err.message);
-        if (err.code === err.PERMISSION_DENIED) {
-          setGpsStatus('denied');
-          setGpsErrorMessage('Location permission denied. Please allow location access in your browser.');
-        } else {
-          setGpsStatus('error');
-          setGpsErrorMessage(err.message || 'Unable to retrieve GPS location.');
-        }
-      },
-      {
-        enableHighAccuracy: true,
-        timeout: 10000,
-        maximumAge: 0
-      }
-    );
-
-    // 2. Real-time watch position tracking user movement continuously
-    const id = navigator.geolocation.watchPosition(
-      (pos) => {
-        const rawPos: GPSPosition = {
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-          accuracy: Math.round(pos.coords.accuracy || 8),
-          altitude: pos.coords.altitude,
-          heading: pos.coords.heading,
-          speed: pos.coords.speed,
-          timestamp: pos.timestamp || Date.now()
-        };
-        const smoothedPos = gpsFilterRef.current.filter(rawPos);
-        latestGpsPositionRef.current = smoothedPos;
-        setGpsPosition(smoothedPos);
-        setGpsStatus('active');
-        updateFromPlaceWithGps(smoothedPos, false, false);
-      },
-      (err) => {
-        console.warn('GPS Error:', err.message);
-        if (err.code === err.PERMISSION_DENIED) {
-          setGpsStatus('denied');
-          setGpsErrorMessage('Location permission denied. Please allow location access.');
-        } else {
-          setGpsStatus('error');
-          setGpsErrorMessage(err.message || 'GPS tracking error.');
-        }
-      },
-      {
-        enableHighAccuracy: true,
-        timeout: 15000,
-        maximumAge: 0
-      }
-    );
-
-    watchIdRef.current = id;
-  }, [updateFromPlaceWithGps]);
+    latestGpsPositionRef.current = null;
+    anchoredAccuracyRef.current = Infinity;
+    const engine = getPrecisionEngine();
+    void engine.requestSensorPermissions();
+    void engine.start();
+  }, [getPrecisionEngine]);
 
   // Stop GPS Tracking
   const stopGpsTracking = useCallback(() => {
-    if (watchIdRef.current !== null) {
-      navigator.geolocation.clearWatch(watchIdRef.current);
-      watchIdRef.current = null;
-    }
+    precisionEngineRef.current?.stop();
     if (simTimerRef.current) {
       clearInterval(simTimerRef.current);
       simTimerRef.current = null;
     }
     setGpsStatus('idle');
     setGpsPosition(null);
+    setLocationDiagnostics(null);
     latestGpsPositionRef.current = null;
-    gpsFilterRef.current.reset();
+    anchoredAccuracyRef.current = Infinity;
   }, []);
 
   // Recenter Camera on User GPS
@@ -384,17 +356,6 @@ const CampusMap: React.FC = () => {
     try {
       iframeRef.current?.contentWindow?.postMessage({ type: 'RECENTER_USER' }, '*');
     } catch (_) { }
-  }, []);
-
-  // Toggle Camera Follow Mode
-  const toggleFollowUser = useCallback(() => {
-    setIsFollowingUser((prev) => {
-      const next = !prev;
-      try {
-        iframeRef.current?.contentWindow?.postMessage({ type: 'SET_FOLLOW_USER', enabled: next }, '*');
-      } catch (_) { }
-      return next;
-    });
   }, []);
 
   // Google Maps Pinpoint Presets for SBJITMR Campus
@@ -416,11 +377,7 @@ const CampusMap: React.FC = () => {
       clearInterval(simTimerRef.current);
       simTimerRef.current = null;
     }
-    if (watchIdRef.current !== null) {
-      navigator.geolocation?.clearWatch(watchIdRef.current);
-      watchIdRef.current = null;
-    }
-    gpsFilterRef.current.reset();
+    precisionEngineRef.current?.stop();
 
     const pos: GPSPosition = {
       lat,
@@ -429,10 +386,15 @@ const CampusMap: React.FC = () => {
       altitude: 0,
       heading: null,
       speed: 0,
-      timestamp: Date.now()
+      timestamp: Date.now(),
+      source: 'manual-pin',
+      providerLabel: 'Google Maps Pin',
+      quality: 'high',
     };
     latestGpsPositionRef.current = pos;
+    anchoredAccuracyRef.current = 2;
     setGpsPosition(pos);
+    setLocationDiagnostics(null);
     setGpsStatus('active');
     setGpsErrorMessage(null);
     setIsGpsModalOpen(false);
@@ -464,41 +426,10 @@ const CampusMap: React.FC = () => {
     applyCustomGps(parsed.lat, parsed.lng, `Pin (${parsed.lat.toFixed(4)}, ${parsed.lng.toFixed(4)})`);
   }, [customCoordsInput, applyCustomGps]);
 
-  // Device orientation / compass heading for mobile devices
-  useEffect(() => {
-    if (gpsStatus !== 'active') return;
-
-    const handleOrientation = (e: DeviceOrientationEvent) => {
-      let heading: number | null = null;
-      if ((e as any).webkitCompassHeading !== undefined && (e as any).webkitCompassHeading !== null) {
-        heading = (e as any).webkitCompassHeading;
-      } else if (e.alpha !== null && !isNaN(e.alpha)) {
-        heading = (360 - e.alpha) % 360;
-      }
-
-      if (heading !== null && !isNaN(heading)) {
-        try {
-          iframeRef.current?.contentWindow?.postMessage({
-            type: 'UPDATE_COMPASS_HEADING',
-            heading: Math.round(heading)
-          }, '*');
-        } catch (_) { }
-      }
-    };
-
-    window.addEventListener('deviceorientationabsolute', handleOrientation as any, true);
-    window.addEventListener('deviceorientation', handleOrientation, true);
-
-    return () => {
-      window.removeEventListener('deviceorientationabsolute', handleOrientation as any, true);
-      window.removeEventListener('deviceorientation', handleOrientation, true);
-    };
-  }, [gpsStatus]);
-
   // Cleanup on unmount
   useEffect(() => {
     return () => {
-      if (watchIdRef.current !== null) navigator.geolocation.clearWatch(watchIdRef.current);
+      precisionEngineRef.current?.stop();
       if (simTimerRef.current) clearInterval(simTimerRef.current);
     };
   }, []);
@@ -514,7 +445,6 @@ const CampusMap: React.FC = () => {
     stopGpsTracking();
     setGpsStatus('simulated');
     setGpsErrorMessage(null);
-    gpsFilterRef.current.reset();
 
     // High-fidelity pathway nodes through SB Jain campus
     const waypoints = [
@@ -608,7 +538,7 @@ const CampusMap: React.FC = () => {
   }, [facultyList]);
 
   // ─── Filtered lists for dropdowns (both identical — user can pick any place for From or Where) ─
-  function filterPlaces(query: string, categoryFilter: string) {
+  function filterPlaces(query: string, categoryFilter: string): PlaceItem[] {
     let list = allPlaces;
     if (categoryFilter === 'academic') list = list.filter(p => ['classroom', 'lab', 'block'].includes(p.type));
     else if (categoryFilter === 'faculty') list = list.filter(p => p.type === 'faculty');
@@ -629,7 +559,7 @@ const CampusMap: React.FC = () => {
         id: 'LIVE_GPS_CUSTOM',
         key: nearest.landmark.id,
         name: `📍 Google Maps Pin (${parsedCoords.lat.toFixed(5)}, ${parsedCoords.lng.toFixed(5)})`,
-        type: 'gate',
+        type: 'gate' as const,
         block: nearest.landmark.block,
         floor: 0,
         floorLabel: 'Ground Floor',
@@ -1298,23 +1228,41 @@ const CampusMap: React.FC = () => {
                     const isWithin = isWithinCampus(gpsPosition.lat, gpsPosition.lng);
                     const distFromCenter = calculateDistanceMeters(gpsPosition.lat, gpsPosition.lng, CAMPUS_GPS_CENTER.lat, CAMPUS_GPS_CENTER.lng);
                     const nearest = findNearestLandmark(gpsPosition.lat, gpsPosition.lng);
+                    const isHighPrecision = gpsPosition.accuracy <= 15;
+                    const isCoarse = gpsPosition.accuracy > 60;
                     return (
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="w-2.5 h-2.5 rounded-full bg-cyan-400 animate-ping" />
-                        <CheckCircle2 size={14} className="text-cyan-400" />
-                        <span className="text-cyan-400 font-bold">
-                          {isWithin ? 'Live GPS Connected · On Campus' : `Outside Campus (${(distFromCenter / 1000).toFixed(1)} km away)`}
-                        </span>
-                        <span className={`font-mono text-[11px] px-2 py-0.5 rounded-md border ${isDark ? 'bg-gray-900 border-gray-700 text-cyan-300' : 'bg-slate-100 border-gray-300 text-cyan-700'}`}>
-                          {gpsPosition.lat.toFixed(5)}° N, {gpsPosition.lng.toFixed(5)}° E
-                        </span>
-                        <span className="text-[11px] text-gray-400">
-                          (±{gpsPosition.accuracy}m Accuracy · Near {nearest.landmark.name})
-                        </span>
-                        {!isWithin && (
-                          <span className="text-[11px] text-amber-400 font-medium">
-                            Placed at Main Gate · Walk or try "Simulate GPS"
+                      <div className="flex flex-col gap-1">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className={`w-2.5 h-2.5 rounded-full animate-ping ${isHighPrecision ? 'bg-emerald-400' : isCoarse ? 'bg-amber-400' : 'bg-cyan-400'}`} />
+                          <CheckCircle2 size={14} className={isHighPrecision ? 'text-emerald-400' : isCoarse ? 'text-amber-400' : 'text-cyan-400'} />
+                          <span className={`font-bold ${isHighPrecision ? 'text-emerald-400' : isCoarse ? 'text-amber-400' : 'text-cyan-400'}`}>
+                            {isWithin ? 'Live GPS Connected · On Campus' : `Outside Campus (${(distFromCenter / 1000).toFixed(1)} km away)`}
                           </span>
+                          <span className={`font-mono text-[11px] px-2 py-0.5 rounded-md border ${isDark ? 'bg-gray-900 border-gray-700 text-cyan-300' : 'bg-slate-100 border-gray-300 text-cyan-700'}`}>
+                            {gpsPosition.lat.toFixed(6)}° N, {gpsPosition.lng.toFixed(6)}° E
+                          </span>
+                          <span className={`text-[11px] font-semibold px-2 py-0.5 rounded-md ${isHighPrecision
+                            ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
+                            : isCoarse
+                              ? 'bg-amber-500/15 text-amber-400 border border-amber-500/30'
+                              : 'bg-cyan-500/15 text-cyan-400 border border-cyan-500/30'
+                            }`}>
+                            ±{Math.round(gpsPosition.accuracy)}m · {gpsPosition.providerLabel || locationDiagnostics?.activeProvider || 'GNSS'}
+                          </span>
+                          <span className="text-[11px] text-gray-400">
+                            Near {nearest.landmark.name}
+                          </span>
+                          {!isWithin && (
+                            <span className="text-[11px] text-amber-400 font-medium">
+                              Placed at Main Gate · Walk or try "Simulate GPS"
+                            </span>
+                          )}
+                        </div>
+                        {locationDiagnostics?.environmentHint && (
+                          <p className="text-[11px] text-amber-400/90 flex items-center gap-1.5">
+                            <AlertTriangle size={12} className="shrink-0" />
+                            <span>{locationDiagnostics.environmentHint}</span>
+                          </p>
                         )}
                       </div>
                     );

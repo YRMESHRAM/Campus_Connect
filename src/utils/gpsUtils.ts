@@ -24,14 +24,32 @@ export const LNG_PER_METER = 1 / METERS_PER_DEG_LNG;
 // Campus boundary radius in meters (entire campus footprint is ~400m x 400m)
 export const CAMPUS_RADIUS_METERS = 500;
 
+export type LocationProviderSource =
+  | 'fused-native'
+  | 'core-location'
+  | 'capacitor-gps'
+  | 'html5-gnss'
+  | 'html5-network'
+  | 'imu-fusion'
+  | 'google-geolocation-api'
+  | 'manual-pin'
+  | 'simulated';
+
+export type LocationQuality = 'high' | 'medium' | 'coarse';
+
 export interface GPSPosition {
   lat: number;
   lng: number;
   accuracy: number; // in meters
   altitude?: number | null;
+  altitudeAccuracy?: number | null;
   heading?: number | null; // in degrees (0 = North, 90 = East)
   speed?: number | null; // in m/s
   timestamp: number;
+  source?: LocationProviderSource;
+  providerLabel?: string;
+  quality?: LocationQuality;
+  satellites?: number | null;
 }
 
 export interface Vector3D {
@@ -175,69 +193,225 @@ export function projectToCampus(lat: number, lng: number): { lat: number; lng: n
 }
 
 /**
- * Exponential Moving Average (EMA) and outlier rejection filter for real-time GPS fixes.
- * Smooths high-frequency GPS jitter while maintaining responsiveness to real movement.
+ * Classify horizontal accuracy into precision tiers.
+ */
+export function classifyAccuracy(accuracyMeters: number): LocationQuality {
+  if (accuracyMeters <= 15) return 'high';
+  if (accuracyMeters <= 60) return 'medium';
+  return 'coarse';
+}
+
+/**
+ * 2D Kalman Filter + Accuracy-Upgrade Snap & Stationary Drift Suppression
+ * operating in local Euclidean campus meters (x = East, z = South) so that
+ * high-precision GNSS fixes (3-10m) immediately override coarse initial
+ * Wi-Fi/Cell/IP fixes (50-2000m) without getting rejected as outliers.
  */
 export class GPSPositionFilter {
   private lastPos: GPSPosition | null = null;
-  private readonly defaultAlpha: number;
+  // Kalman state in campus meters: position (x, z) and velocity (vx, vz)
+  private x = 0;
+  private z = 0;
+  private vx = 0;
+  private vz = 0;
+  // Position variance (m^2) and velocity variance ((m/s)^2)
+  private pPos = 10000;
+  private pVel = 4;
+  private lastValidTimestamp = 0;
+  private bestAccuracySeen = Infinity;
+  private readonly processNoiseAccel: number;
 
   constructor(defaultAlpha = 0.45) {
-    this.defaultAlpha = defaultAlpha;
+    // Map legacy alpha parameter sensibly into process acceleration noise (m/s^2)
+    this.processNoiseAccel = Math.max(0.35, Math.min(2.5, defaultAlpha * 2.2));
+  }
+
+  /**
+   * Nudge state by IMU dead-reckoning delta (in meters) between sparse GPS fixes.
+   */
+  applyDeadReckoning(dxMeters: number, dzMeters: number, headingDeg: number | null, timestamp: number): GPSPosition | null {
+    if (!this.lastPos) return null;
+    this.x += dxMeters;
+    this.z += dzMeters;
+    // Grow uncertainty slightly during dead reckoning
+    this.pPos = Math.min(400, this.pPos + 0.35);
+
+    const coords = campusCoordsToGps(this.x, this.z);
+    const updated: GPSPosition = {
+      ...this.lastPos,
+      lat: Number(coords.lat.toFixed(7)),
+      lng: Number(coords.lng.toFixed(7)),
+      accuracy: Math.max(this.lastPos.accuracy, Math.round(Math.sqrt(this.pPos))),
+      heading: headingDeg !== null ? Number(headingDeg.toFixed(1)) : this.lastPos.heading,
+      speed: 1.15,
+      timestamp,
+      source: 'imu-fusion',
+      providerLabel: 'IMU + GNSS Sensor Fusion',
+      quality: classifyAccuracy(Math.max(this.lastPos.accuracy, Math.round(Math.sqrt(this.pPos)))),
+    };
+    this.lastPos = updated;
+    return updated;
   }
 
   filter(pos: GPSPosition): GPSPosition {
+    const measAcc = Math.max(1.5, pos.accuracy || 15);
+    const campusPt = gpsToCampusCoords(pos.lat, pos.lng);
+    const quality = pos.quality ?? classifyAccuracy(measAcc);
+
+    // 1. First fix initialization
     if (!this.lastPos) {
-      this.lastPos = { ...pos };
-      return pos;
+      this.x = campusPt.x;
+      this.z = campusPt.z;
+      this.vx = 0;
+      this.vz = 0;
+      this.pPos = measAcc * measAcc;
+      this.pVel = 2.0;
+      this.lastValidTimestamp = pos.timestamp;
+      this.bestAccuracySeen = measAcc;
+
+      const initPos: GPSPosition = { ...pos, accuracy: measAcc, quality };
+      this.lastPos = initPos;
+      return initPos;
     }
 
-    const dt = Math.max(0.1, (pos.timestamp - this.lastPos.timestamp) / 1000);
-    const dist = calculateDistanceMeters(this.lastPos.lat, this.lastPos.lng, pos.lat, pos.lng);
-    const speed = dist / dt;
+    const dt = Math.max(0.1, Math.min(30, (pos.timestamp - this.lastValidTimestamp) / 1000));
+    const dxRaw = campusPt.x - this.x;
+    const dzRaw = campusPt.z - this.z;
+    const distMeters = Math.hypot(dxRaw, dzRaw);
+    const impliedSpeed = distMeters / dt;
+    const currentUncertainty = Math.sqrt(Math.max(1, this.pPos));
 
-    // Adapt smoothing factor based on GPS accuracy:
-    // If accuracy is high (< 5m), trust fix more (alpha higher)
-    // If accuracy is poor (> 20m), smooth more aggressively (alpha lower)
-    let alpha = this.defaultAlpha;
-    if (pos.accuracy <= 5) {
-      alpha = 0.70;
-    } else if (pos.accuracy > 25) {
-      alpha = 0.20;
+    // 2. Ignore degraded coarse fixes when we already have a recent accurate GNSS lock
+    const timeSinceLast = (pos.timestamp - this.lastValidTimestamp) / 1000;
+    if (
+      this.bestAccuracySeen <= 15 &&
+      measAcc > 55 &&
+      timeSinceLast < 20
+    ) {
+      return this.lastPos;
     }
 
-    // Outlier rejection: if walking speed > 15 m/s (~54 km/h) and jump > 30m, dampen spike
-    if (speed > 15 && dist > 30) {
-      alpha = 0.08;
+    // 3. CRITICAL FIX: If the previous state was coarse/noisy and a significantly
+    //    more accurate GNSS fix just arrived, SNAP directly to the accurate fix!
+    const isMajorAccuracyUpgrade =
+      (currentUncertainty > 30 && measAcc <= 22) ||
+      (measAcc <= 15 && measAcc < currentUncertainty * 0.45 && distMeters > 8);
+
+    if (isMajorAccuracyUpgrade) {
+      this.x = campusPt.x;
+      this.z = campusPt.z;
+      this.vx = 0;
+      this.vz = 0;
+      this.pPos = measAcc * measAcc;
+      this.pVel = 1.5;
+      this.lastValidTimestamp = pos.timestamp;
+      this.bestAccuracySeen = Math.min(this.bestAccuracySeen, measAcc);
+
+      const snapped: GPSPosition = {
+        ...pos,
+        lat: Number(pos.lat.toFixed(7)),
+        lng: Number(pos.lng.toFixed(7)),
+        accuracy: Number(measAcc.toFixed(1)),
+        quality,
+      };
+      this.lastPos = snapped;
+      return snapped;
     }
 
-    const smoothedLat = this.lastPos.lat + alpha * (pos.lat - this.lastPos.lat);
-    const smoothedLng = this.lastPos.lng + alpha * (pos.lng - this.lastPos.lng);
+    // 4. Reject impossible multipath jumps ONLY when current lock is already tight
+    if (currentUncertainty <= 15 && impliedSpeed > 18 && distMeters > 35 && measAcc > 10) {
+      // Heavily inflate measurement variance instead of hard-dropping
+      const rReject = measAcc * measAcc * 25;
+      const kReject = this.pPos / (this.pPos + rReject);
+      this.x += kReject * dxRaw;
+      this.z += kReject * dzRaw;
+      return this.lastPos;
+    }
 
-    // Compute heading from movement vector if device didn't report one
+    // 5. Stationary drift suppression (eliminates random 2-5m GPS wander when standing still)
+    const reportedSpeed = pos.speed ?? null;
+    const isLikelyStationary =
+      (reportedSpeed !== null && reportedSpeed < 0.35) &&
+      distMeters < Math.max(2.2, measAcc * 0.45) &&
+      dt < 8;
+
+    // 6. Kalman Predict Step
+    if (!isLikelyStationary) {
+      // Dampen velocity slowly so stopping doesn't overshoot
+      const velDecay = Math.exp(-dt * 0.7);
+      this.x += this.vx * dt * velDecay;
+      this.z += this.vz * dt * velDecay;
+      this.vx *= velDecay;
+      this.vz *= velDecay;
+    }
+
+    const qPos = Math.pow(this.processNoiseAccel * dt, 2) + (isLikelyStationary ? 0.05 : 0.4 * dt);
+    this.pPos += this.pVel * dt * dt + qPos;
+    this.pVel = Math.min(9, this.pVel + 0.25 * dt);
+
+    // 7. Kalman Update Step weighted by inverse variance (1 / accuracy^2)
+    const rMeas = isLikelyStationary ? measAcc * measAcc * 2.5 : measAcc * measAcc;
+    const kalmanGain = this.pPos / (this.pPos + rMeas);
+
+    const innovX = campusPt.x - this.x;
+    const innovZ = campusPt.z - this.z;
+
+    this.x += kalmanGain * innovX;
+    this.z += kalmanGain * innovZ;
+    this.pPos = Math.max(2.25, (1 - kalmanGain) * this.pPos);
+
+    if (!isLikelyStationary && dt >= 0.25) {
+      const instVx = innovX / dt;
+      const instVz = innovZ / dt;
+      const vGain = Math.min(0.45, kalmanGain * 0.6);
+      this.vx = Math.max(-6, Math.min(6, this.vx + vGain * (instVx - this.vx)));
+      this.vz = Math.max(-6, Math.min(6, this.vz + vGain * (instVz - this.vz)));
+    }
+
+    this.lastValidTimestamp = pos.timestamp;
+    this.bestAccuracySeen = Math.min(this.bestAccuracySeen, measAcc);
+
+    const filteredLatLng = campusCoordsToGps(this.x, this.z);
+    const filteredAccuracy = Number(Math.min(measAcc, Math.max(1.5, Math.sqrt(this.pPos))).toFixed(1));
+
+    // Compute heading from movement vector if device/compass didn't supply one
     let heading = pos.heading;
-    if ((heading === null || heading === undefined || isNaN(heading)) && dist > 0.6) {
-      const dLat = (pos.lat - this.lastPos.lat) * METERS_PER_DEG_LAT;
-      const dLng = (pos.lng - this.lastPos.lng) * METERS_PER_DEG_LNG;
-      const angleRad = Math.atan2(dLng, dLat); // angle from North (0 rad) clockwise
+    const speedOut = Math.hypot(this.vx, this.vz);
+    if ((heading === null || heading === undefined || isNaN(heading)) && distMeters > 0.8) {
+      // North is -Z, East is +X
+      const angleRad = Math.atan2(dxRaw, -dzRaw);
       heading = (angleRad * (180 / Math.PI) + 360) % 360;
     }
 
     const smoothed: GPSPosition = {
       ...pos,
-      lat: Number(smoothedLat.toFixed(7)),
-      lng: Number(smoothedLng.toFixed(7)),
+      lat: Number(filteredLatLng.lat.toFixed(7)),
+      lng: Number(filteredLatLng.lng.toFixed(7)),
+      accuracy: filteredAccuracy,
       heading: heading !== null && heading !== undefined ? Number(heading.toFixed(1)) : null,
-      speed: Number(speed.toFixed(2)),
+      speed: Number((reportedSpeed !== null ? reportedSpeed : speedOut).toFixed(2)),
       timestamp: pos.timestamp,
+      quality: classifyAccuracy(filteredAccuracy),
     };
 
     this.lastPos = smoothed;
     return smoothed;
   }
 
+  getBestAccuracy(): number {
+    return this.bestAccuracySeen;
+  }
+
   reset() {
     this.lastPos = null;
+    this.x = 0;
+    this.z = 0;
+    this.vx = 0;
+    this.vz = 0;
+    this.pPos = 10000;
+    this.pVel = 4;
+    this.lastValidTimestamp = 0;
+    this.bestAccuracySeen = Infinity;
   }
 }
 

@@ -2469,6 +2469,7 @@
     let cursorPuckMesh = null;
     let cursorShadowMesh = null;
     let cursorPulseRing = null;
+    let cursorAccuracyDisc = null;
     let cursorForwardBeam = null;
     let cursorLabelObj = null;
 
@@ -2574,7 +2575,20 @@
       cursorForwardBeam.position.y = 0.12;
       googleMapsCursorGroup.add(cursorForwardBeam);
 
-      // 6. Pulse Radar Ring at base
+      // 6. Pulse Radar Ring + Dynamic Accuracy Disc at base
+      const accDiscGeo = new THREE.CircleGeometry(1, 40);
+      accDiscGeo.rotateX(-Math.PI / 2);
+      const accDiscMat = new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.14,
+        depthWrite: false,
+        side: THREE.DoubleSide
+      });
+      cursorAccuracyDisc = new THREE.Mesh(accDiscGeo, accDiscMat);
+      cursorAccuracyDisc.position.y = 0.06;
+      googleMapsCursorGroup.add(cursorAccuracyDisc);
+
       const pulseGeo = new THREE.RingGeometry(2.35, 4.0, 36);
       pulseGeo.rotateX(-Math.PI / 2);
       const pulseRingMat = new THREE.MeshBasicMaterial({
@@ -2644,7 +2658,7 @@
     let isFollowUserMode = false;
     let lastUserGpsPos = null;
 
-    function updateUserGPSMarker(x, z, accuracy, heading, yOverride, angleOverride) {
+    function updateUserGPSMarker(x, z, accuracy, heading, yOverride, angleOverride, quality) {
       const cursor = getOrCreateGoogleMapsCursor();
       cursor.visible = true;
 
@@ -2695,6 +2709,24 @@
         targetCursorPos = targetPos;
       }
       targetAccuracyMeters = accuracy || 5;
+
+      // Update floating pill label & accuracy disc color/radius
+      if (cursorLabelObj && cursorLabelObj.element) {
+        const roundedAcc = Math.round(targetAccuracyMeters);
+        cursorLabelObj.element.textContent = roundedAcc > 60
+          ? `📍 You (±${roundedAcc}m · Refining)`
+          : `📍 You (±${roundedAcc}m)`;
+      }
+      if (cursorAccuracyDisc) {
+        const discRadius = Math.max(2.0, Math.min(28, targetAccuracyMeters));
+        cursorAccuracyDisc.scale.set(discRadius, 1, discRadius);
+        const discColor = quality === 'high' || targetAccuracyMeters <= 15
+          ? 0x10b981
+          : quality === 'coarse' || targetAccuracyMeters > 60
+            ? 0xf59e0b
+            : 0x38bdf8;
+        cursorAccuracyDisc.material.color.setHex(discColor);
+      }
 
       // Orientation: angleOverride, or compass heading (deg), or movement delta
       if (angleOverride !== undefined && angleOverride !== null) {
@@ -2776,12 +2808,11 @@
       // Rebuild ahead path
       buildRoutePathAhead(pointsAhead);
 
-      // Auto-orient arrow along route if no GPS compass heading active
-      if (pointsAhead.length >= 2 && googleMapsCursorGroup) {
+      // Auto-orient arrow along route ONLY if no live compass/movement heading is active
+      if (pointsAhead.length >= 2 && googleMapsCursorGroup && targetCursorRotation === null) {
         const forwardDir = new THREE.Vector3().subVectors(pointsAhead[1], pointsAhead[0]).normalize();
         if (forwardDir.lengthSq() > 0.001) {
-          const angle = Math.atan2(forwardDir.x, forwardDir.z);
-          googleMapsCursorGroup.rotation.y = angle;
+          targetCursorRotation = Math.atan2(forwardDir.x, forwardDir.z);
         }
       }
 
@@ -2938,7 +2969,8 @@
         var gpsZ = e.data.z !== undefined ? e.data.z : 0;
         var accuracyMeters = e.data.accuracy || 5;
         var headingDeg = e.data.heading !== undefined ? e.data.heading : null;
-        updateUserGPSMarker(gpsX, gpsZ, accuracyMeters, headingDeg);
+        var fixQuality = e.data.quality || null;
+        updateUserGPSMarker(gpsX, gpsZ, accuracyMeters, headingDeg, null, null, fixQuality);
       } else if (e.data.type === 'UPDATE_COMPASS_HEADING') {
         if (e.data.heading !== undefined && !isNaN(e.data.heading)) {
           targetCursorRotation = Math.PI - (e.data.heading * Math.PI / 180);
