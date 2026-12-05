@@ -60,6 +60,22 @@ export function getAnnouncements(): Announcement[] {
   }
 }
 
+export const ANNOUNCEMENTS_EVENT = 'campus-announcements-updated';
+
+function notifyAnnouncementListeners(updated: Announcement[]) {
+  window.dispatchEvent(new CustomEvent(ANNOUNCEMENTS_EVENT, { detail: updated }));
+  try {
+    window.dispatchEvent(
+      new StorageEvent('storage', {
+        key: STORAGE_KEY,
+        newValue: JSON.stringify(updated),
+      })
+    );
+  } catch {
+    // Some browsers disallow constructing StorageEvent directly
+  }
+}
+
 // ─── Write ────────────────────────────────────────────────────────────────────
 export function addAnnouncement(
   text: string,
@@ -80,14 +96,7 @@ export function addAnnouncement(
   // Keep a max of 30 announcements
   const updated = [item, ...current].slice(0, 30);
   localStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
-
-  // Manually dispatch storage event so same-tab listeners can react
-  window.dispatchEvent(
-    new StorageEvent('storage', {
-      key:      STORAGE_KEY,
-      newValue: JSON.stringify(updated),
-    })
-  );
+  notifyAnnouncementListeners(updated);
 
   return item;
 }
@@ -97,23 +106,24 @@ export function deleteAnnouncement(id: string): void {
   const current = getAnnouncements();
   const updated = current.filter((a) => a.id !== id);
   localStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
-
-  window.dispatchEvent(
-    new StorageEvent('storage', {
-      key:      STORAGE_KEY,
-      newValue: JSON.stringify(updated),
-    })
-  );
+  notifyAnnouncementListeners(updated);
 }
 
 // ─── Subscribe ────────────────────────────────────────────────────────────────
 /** Calls `callback` whenever announcements change. Returns an unsubscribe fn. */
 export function subscribeAnnouncements(callback: (items: Announcement[]) => void): () => void {
-  const handler = (e: StorageEvent) => {
+  const storageHandler = (e: StorageEvent) => {
     if (e.key === STORAGE_KEY) {
       callback(getAnnouncements());
     }
   };
-  window.addEventListener('storage', handler);
-  return () => window.removeEventListener('storage', handler);
+  const customHandler = () => {
+    callback(getAnnouncements());
+  };
+  window.addEventListener('storage', storageHandler);
+  window.addEventListener(ANNOUNCEMENTS_EVENT, customHandler);
+  return () => {
+    window.removeEventListener('storage', storageHandler);
+    window.removeEventListener(ANNOUNCEMENTS_EVENT, customHandler);
+  };
 }

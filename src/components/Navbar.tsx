@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import { 
@@ -12,7 +12,13 @@ import {
   Home 
 } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
-import notifications from '../data/notifications.json';
+import {
+  getNotifications,
+  markAllNotificationsRead,
+  markNotificationRead,
+  subscribeNotifications,
+  type AppNotification,
+} from '../utils/notificationStore';
 
 interface NavbarProps {
   onMenuClick?: () => void;
@@ -25,6 +31,12 @@ const Navbar: React.FC<NavbarProps> = ({ onMenuClick, isFaculty = false }) => {
 
   const [showNotifications, setShowNotifications] = useState(false);
   const [showProfile, setShowProfile] = useState(false);
+  const [notifications, setNotifications] = useState<AppNotification[]>(() => getNotifications());
+
+  useEffect(() => {
+    setNotifications(getNotifications());
+    return subscribeNotifications(setNotifications);
+  }, []);
 
   const isLoggedIn = isFaculty || !!localStorage.getItem('facultyLoggedIn');
   const facultyName = localStorage.getItem('facultyName') || '';
@@ -33,6 +45,16 @@ const Navbar: React.FC<NavbarProps> = ({ onMenuClick, isFaculty = false }) => {
   const facultyDisplayRole = facultyDepartment ? `${facultyDesignation}, ${facultyDepartment}` : facultyDesignation;
 
   const unreadCount = notifications.filter((n) => !n.isRead).length;
+
+  const handleToggleNotifications = () => {
+    const nextOpen = !showNotifications;
+    setShowNotifications(nextOpen);
+    setShowProfile(false);
+    if (nextOpen) {
+      markAllNotificationsRead();
+      setNotifications(getNotifications());
+    }
+  };
 
   const handleLogout = () => {
     localStorage.removeItem('facultyLoggedIn');
@@ -81,7 +103,7 @@ const Navbar: React.FC<NavbarProps> = ({ onMenuClick, isFaculty = false }) => {
           {/* Notifications Dropdown */}
           <div className="relative">
             <button
-              onClick={() => { setShowNotifications(!showNotifications); setShowProfile(false); }}
+              onClick={handleToggleNotifications}
               className={`p-2 rounded-xl transition-all relative ${isDark ? 'hover:bg-gray-800 text-gray-300' : 'hover:bg-gray-100 text-gray-600'}`}
             >
               <Bell size={18} />
@@ -105,7 +127,14 @@ const Navbar: React.FC<NavbarProps> = ({ onMenuClick, isFaculty = false }) => {
                   </div>
                   <div className="max-h-80 overflow-y-auto scrollbar-thin">
                     {notifications.map((n) => (
-                      <div key={n.id} className={`px-4 py-3 border-b transition-colors cursor-pointer ${!n.isRead ? (isDark ? 'bg-green-900/20' : 'bg-green-50/50') : ''} ${isDark ? 'border-gray-700 hover:bg-gray-700/50' : 'border-gray-50 hover:bg-gray-50'}`}>
+                      <div
+                        key={n.id}
+                        onClick={() => {
+                          markNotificationRead(n.id);
+                          setNotifications(getNotifications());
+                        }}
+                        className={`px-4 py-3 border-b transition-colors cursor-pointer ${!n.isRead ? (isDark ? 'bg-green-900/20' : 'bg-green-50/50') : ''} ${isDark ? 'border-gray-700 hover:bg-gray-700/50' : 'border-gray-50 hover:bg-gray-50'}`}
+                      >
                         <div className="flex items-start gap-3">
                           <div className={`w-2 h-2 rounded-full mt-1.5 flex-shrink-0 ${!n.isRead ? 'bg-green-500' : (isDark ? 'bg-gray-600' : 'bg-gray-200')}`} />
                           <div>
@@ -120,7 +149,11 @@ const Navbar: React.FC<NavbarProps> = ({ onMenuClick, isFaculty = false }) => {
                   <div className="px-4 py-3">
                     <Link
                       to="/notifications"
-                      onClick={() => setShowNotifications(false)}
+                      onClick={() => {
+                        markAllNotificationsRead();
+                        setNotifications(getNotifications());
+                        setShowNotifications(false);
+                      }}
                       className="text-sm text-green-600 font-medium hover:text-green-700"
                     >
                       View all notifications →

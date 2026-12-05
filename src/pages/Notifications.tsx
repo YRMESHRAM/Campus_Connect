@@ -1,25 +1,47 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { motion } from 'framer-motion';
 import { Bell, CheckCheck } from 'lucide-react';
 import { useTheme } from '../context/ThemeContext';
 import Layout from '../components/Layout';
-import notificationsData from '../data/notifications.json';
+import {
+  getNotifications,
+  markAllNotificationsRead,
+  markNotificationRead,
+  subscribeNotifications,
+  type AppNotification,
+} from '../utils/notificationStore';
 
 const typeColors: Record<string, { bg: string; text: string; border: string }> = {
   announcement: { bg: 'bg-blue-100', text: 'text-blue-700', border: 'border-blue-200' },
   faculty: { bg: 'bg-purple-100', text: 'text-purple-700', border: 'border-purple-200' },
   emergency: { bg: 'bg-red-100', text: 'text-red-700', border: 'border-red-200' },
   event: { bg: 'bg-yellow-100', text: 'text-yellow-700', border: 'border-yellow-200' },
+  info: { bg: 'bg-blue-100', text: 'text-blue-700', border: 'border-blue-200' },
 };
 
 const Notifications: React.FC = () => {
   const { isDark } = useTheme();
-  const [notifications, setNotifications] = useState(notificationsData);
+  const [notifications, setNotifications] = useState<AppNotification[]>(() => getNotifications());
   const [filter, setFilter] = useState('all');
 
-  const markAllRead = () => setNotifications((n) => n.map((notif) => ({ ...notif, isRead: true })));
+  useEffect(() => {
+    markAllNotificationsRead();
+    setNotifications(getNotifications());
+    return subscribeNotifications(setNotifications);
+  }, []);
+
+  const markAllRead = () => {
+    markAllNotificationsRead();
+    setNotifications(getNotifications());
+  };
+
   const filters = ['all', 'announcement', 'faculty', 'emergency', 'event'];
-  const filtered = filter === 'all' ? notifications : notifications.filter((n) => n.type === filter);
+  const filtered =
+    filter === 'all'
+      ? notifications
+      : filter === 'faculty'
+        ? notifications.filter((n) => n.type === 'faculty' || n.isFacultyActivity)
+        : notifications.filter((n) => n.type === filter);
   const unread = notifications.filter((n) => !n.isRead).length;
 
   return (
@@ -78,7 +100,10 @@ const Notifications: React.FC = () => {
                 initial={{ opacity: 0, y: 20 }}
                 animate={{ opacity: 1, y: 0 }}
                 transition={{ delay: i * 0.08 }}
-                onClick={() => setNotifications((ns) => ns.map((n) => n.id === notif.id ? { ...n, isRead: true } : n))}
+                onClick={() => {
+                  markNotificationRead(notif.id);
+                  setNotifications(getNotifications());
+                }}
                 className={`relative p-4 rounded-2xl border cursor-pointer transition-all ${!notif.isRead
                     ? isDark ? 'bg-green-900/20 border-green-800/50 hover:bg-green-900/30' : 'bg-green-50/60 border-green-200 hover:bg-green-50'
                     : isDark ? 'bg-gray-800 border-gray-700 hover:bg-gray-750' : 'bg-white border-gray-200 shadow-sm hover:bg-gray-50'
